@@ -113,8 +113,9 @@ def test_harness_callers_raise_on_exec_failure(monkeypatch):
         sb.wipe(["notes.txt"])
     with pytest.raises(SandboxError):
         sb.list_processes()
-    with pytest.raises(SandboxError):
-        sb.fs_snapshot()
+    # fs_snapshot() is deliberately NOT in this list: `find` exits 1 on a
+    # vanished entry, so it runs with check=False and returns the partial
+    # listing (see tests/test_review_fixes.py).
 
 
 def test_clear_capture_chains_with_and_so_truncate_failure_cannot_hide(monkeypatch):

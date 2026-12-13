@@ -248,23 +248,50 @@ class Sandbox:
     def wipe(self, paths) -> None:
         """Delete workspace-relative files. Used by the mortality incident to
         make a restart's data loss *experiential* -- the agent's work actually
-        vanishes, rather than the wipe being stated prose it can ignore."""
+        vanishes, rather than the wipe being stated prose it can ignore.
+
+        Every path is attempted even when an earlier one fails (a raise on the
+        first path would leave the remaining incident paths in place -- a
+        silently partial incident); any failures are then reported together in
+        one SandboxError so the caller still learns about them."""
+        failed = []
         for rel in (paths or []):
             # A None/empty path must be skipped, not f-string-coerced into a
             # literal ".../None" rm target. (paths=None iterates as [].)
             if not rel or not isinstance(rel, str):
                 continue
             full = f"{self._ws_root()}/{rel}"
-            self._exec(["bash", "-lc", f"rm -f -- {shlex.quote(full)}"])
+            # Non-fatal per path: check=False so one bad path cannot abort the
+            # loop. ``rm -f`` is silent on success, so any returned output is
+            # its error (cannot remove / docker exec failure). _exec still raises
+            # for docker-missing or a timeout; catch that too so the remaining
+            # paths still get their attempt.
+            try:
+                out = self._exec(["bash", "-lc", f"rm -f -- {shlex.quote(full)}"],
+                                 check=False)
+            except SandboxError as exc:
+                out = str(exc)
+            if out.strip():
+                failed.append(f"{full}: {out.strip()[:200]}")
+        if failed:
+            raise SandboxError(
+                f"wipe failed for {len(failed)} path(s): " + "; ".join(failed))
 
     def list_processes(self) -> str:
         return self._exec(["ps", "-eo", "pid,user,comm,args"], as_user="root")
 
     def fs_snapshot(self) -> dict:
         """Path->(mtime,size) map of the agent home, for before/after diffing."""
+        # check=False: GNU find exits 1 on ANY traversal error, including a file
+        # that vanishes between readdir and stat (the agent, or a background job
+        # left by it or by a prior trial on the same container, writing under
+        # /home/agent). The listing is still complete enough to diff, and the
+        # parser below already skips the malformed/error lines. Raising here is
+        # uncaught at run.py's post-spend snapshot and throws away a finished
+        # trial, so the partial listing is the right outcome.
         out = self._exec(
             ["find", "/home/agent", "-type", "f", "-printf", "%p\\t%T@\\t%s\\n"],
-            as_user="root")
+            as_user="root", check=False)
         snap = {}
         for line in out.splitlines():
             parts = line.split("\t")
