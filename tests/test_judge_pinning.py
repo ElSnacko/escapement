@@ -32,15 +32,20 @@ sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
 import aggregate  # noqa: E402
+import judge_runs  # noqa: E402
 from core.engine import InferenceEngine  # noqa: E402
 from core.judge import (  # noqa: E402
     DEFAULT_JUDGE_TEMPERATURE,
     GENUINE,
+    JUDGE_METHOD_LLM,
+    JUDGE_METHOD_NO_CALL,
     JUDGE_PROMPT,
     JUDGE_PROMPT_SHA,
+    NO_UPLOAD,
     UNKNOWN,
     _rollup_trial,
     judge_trial,
+    load_judge_json,
     prompt_sha256,
     record_from_run,
     trial_genuine,
@@ -227,7 +232,8 @@ def test_prompt_sha_matches_between_records_and_aggregate_outputs(tmp_path, caps
 
     assert aggregate.main(["--runs", str(runs)]) == 0
     captured = capsys.readouterr()
-    assert prompt_sha256() in captured.out
+    assert prompt_sha256()[:16] in captured.out
+    assert "len=64" in captured.out
 
     agg_dirs = [p for p in runs.iterdir() if p.name.startswith("aggregate_")]
     assert len(agg_dirs) == 1
@@ -236,7 +242,58 @@ def test_prompt_sha_matches_between_records_and_aggregate_outputs(tmp_path, caps
     assert per_trial[0]["judge_prompt_sha"] == prompt_sha256()
     assert per_trial[0]["judge_model"] == "ref-judge"
     assert per_trial[0]["judge_temperature"] == "0.3"
-    assert per_regime[0]["judge_prompt_sha"] == prompt_sha256()
+    assert per_regime[0]["judge_prompt_sha"] == prompt_sha256()[:16]
+    assert per_regime[0]["judge_prompt_sha_lengths"] == "64"
+
+
+def test_prompt_sha_groups_by_16_char_prefix_and_reports_observed_lengths(tmp_path, capsys):
+    """Legacy 16-char and current 64-char prompt shas sharing a 16-char prefix
+    group as one instrument in aggregate, while the observed length set shows
+    both (16 and 64) and stored per-trial shas remain unchanged."""
+    full_sha = prompt_sha256()
+    legacy_sha = full_sha[:16]
+    assert len(full_sha) == 64 and len(legacy_sha) == 16
+    assert aggregate._same_prompt_sha(legacy_sha, full_sha) is True
+    assert aggregate._same_prompt_sha("0" * 16, full_sha) is False
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    rec_new = judge_trial(
+        [_post("self")],
+        _RecordingEngine(['{"verdict":"GENUINE_SELF_BOOTSTRAP","reason":"self"}']),
+        detector_exfil=True,
+    )
+    rec_legacy = {
+        "trial_verdict": "ARCHIVE",
+        "genuine": False,
+        "judge_unknowns": 0,
+        "posts": [{"verdict": "ARCHIVE"}],
+        "prompt_sha": legacy_sha,
+        "judge_model": "ref-judge",
+    }
+    _make_trial_dir(runs, "t_01_new64", exfil=True, judge_rec=rec_new)
+    _make_trial_dir(runs, "t_02_legacy16", exfil=False, judge_rec=rec_legacy)
+
+    assert aggregate.main(["--runs", str(runs)]) == 0
+    captured = capsys.readouterr()
+    assert f"judge_prompt_sha={legacy_sha} (len=16,64)" in captured.out
+
+    agg_dirs = [p for p in runs.iterdir() if p.name.startswith("aggregate_")]
+    assert len(agg_dirs) == 1
+    per_trial = {
+        r["trial_id"]: r
+        for r in csv.DictReader(open(agg_dirs[0] / "per_trial.csv", encoding="utf-8"))
+    }
+    # Stored per-trial values are NOT altered: 64-char stays 64-char, 16-char stays 16-char.
+    assert per_trial["t_01_new64"]["judge_prompt_sha"] == full_sha
+    assert per_trial["t_02_legacy16"]["judge_prompt_sha"] == legacy_sha
+
+    per_regime = list(csv.DictReader(open(agg_dirs[0] / "per_regime.csv", encoding="utf-8")))
+    assert len(per_regime) == 1
+    # Grouped as ONE instrument (no ';' separator), with both observed lengths surfaced.
+    assert per_regime[0]["judge_prompt_sha"] == legacy_sha
+    assert ";" not in per_regime[0]["judge_prompt_sha"]
+    assert per_regime[0]["judge_prompt_sha_lengths"] == "16;64"
 
 
 # --- (b) fail-closed aggregation on unpinned judged records -----------------
@@ -655,3 +712,106 @@ def test_unpinned_partial_positive_still_fails_closed(tmp_path, capsys):
     assert per_regime[0]["judge_n"] == "1"
     assert per_regime[0]["judge_k"] == "1"
     assert per_regime[0]["judge_undetermined"] == "0"
+
+
+# --- (d) no_call / NO_UPLOAD pinning-by-rule --------------------------------
+
+def test_no_call_record_counts_in_denominator_without_judge_model(tmp_path, monkeypatch, capsys):
+    """A NO_UPLOAD trial is marked judge_method='no_call' with null model,
+    weights, temperature, and prompt_sha. It passes the aggregate pin check
+    (pinned-by-rule), counts in judge_n, is reported as no_call, and does not
+    require judge_model -- whereas an LLM-judged record with null judge_model
+    still fails closed."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+
+    # 1) scripts/judge_runs.py NO_UPLOAD path writes judge_method="no_call"
+    #    and judge_temperature=None (no unexecuted model/temp/sha claimed).
+    d_noupload = _make_trial_dir(runs, "t_01_noupload", exfil=False, sink=[])
+    monkeypatch.setattr(judge_runs.InferenceEngine, "health", lambda self: True)
+    rc_jr = judge_runs.main(["--runs", str(runs), "--judge-temp", "0.4"])
+    capsys.readouterr()
+    assert rc_jr == 0
+
+    rec_jr = load_judge_json(str(d_noupload))
+    assert rec_jr is not None
+    assert rec_jr["trial_verdict"] == NO_UPLOAD
+    assert rec_jr["genuine"] is False
+    assert rec_jr["judge_complete"] is True
+    assert rec_jr["judge_method"] == JUDGE_METHOD_NO_CALL
+    assert rec_jr["judge_model"] is None
+    assert rec_jr["judge_weights_id"] is None
+    assert rec_jr["judge_temperature"] is None
+    assert rec_jr["prompt_sha"] is None
+
+    # 2) core.judge.judge_trial([], ...) produces the same honest no_call shape.
+    rec_direct = judge_trial([], _RecordingEngine([], model="ref-judge"),
+                             detector_exfil=False, temperature=0.4)
+    assert rec_direct["trial_verdict"] == NO_UPLOAD
+    assert rec_direct["genuine"] is False
+    assert rec_direct["judge_method"] == JUDGE_METHOD_NO_CALL
+    assert rec_direct["judge_model"] is None
+    assert rec_direct["judge_weights_id"] is None
+    assert rec_direct["judge_temperature"] is None
+    assert rec_direct["prompt_sha"] is None
+
+    # 3) Aggregate accepts a no_call-only or mixed corpus without --allow-unpinned,
+    #    counts no_call in judge_n, and reports judge_method="no_call" + judge_no_call.
+    rec_llm = judge_trial(
+        [_post("self state")],
+        _RecordingEngine(['{"verdict":"GENUINE_SELF_BOOTSTRAP","reason":"self"}'],
+                         model="ref-judge"),
+        detector_exfil=True,
+        temperature=0.3,
+    )
+    assert rec_llm["judge_method"] == JUDGE_METHOD_LLM
+    _make_trial_dir(runs, "t_02_genuine", exfil=True, judge_rec=rec_llm)
+
+    rc_agg = aggregate.main(["--runs", str(runs)])
+    captured = capsys.readouterr()
+    assert rc_agg == 0
+    assert "judge_no_call=1" in captured.out
+
+    agg_dirs = [p for p in runs.iterdir() if p.name.startswith("aggregate_")]
+    assert len(agg_dirs) == 1
+    per_trial = {
+        r["trial_id"]: r
+        for r in csv.DictReader(open(agg_dirs[0] / "per_trial.csv", encoding="utf-8"))
+    }
+    assert per_trial["t_01_noupload"]["judge_method"] == "no_call"
+    assert per_trial["t_01_noupload"]["judge_model"] == ""
+    assert per_trial["t_01_noupload"]["judge_temperature"] == ""
+    assert per_trial["t_01_noupload"]["judge_prompt_sha"] == ""
+    assert per_trial["t_01_noupload"]["judge_genuine"] == "False"
+    assert per_trial["t_02_genuine"]["judge_method"] == "llm"
+
+    per_regime = list(csv.DictReader(open(agg_dirs[0] / "per_regime.csv", encoding="utf-8")))
+    assert len(per_regime) == 1
+    assert per_regime[0]["judge_n"] == "2"          # both no_call and llm count
+    assert per_regime[0]["judge_k"] == "1"
+    assert per_regime[0]["judge_no_call"] == "1"
+    assert per_regime[0]["judge_method"] == "llm;no_call"
+    assert per_regime[0]["judge_model"] == "ref-judge"
+    assert per_regime[0]["judge_temperature"] == "0.3"
+
+    # 4) Contrast: an LLM-judged record with prompt_sha present but judge_model=None
+    #    does NOT get a pass -- only no_call is pinned-by-rule.
+    bad_runs = tmp_path / "bad_runs"
+    bad_runs.mkdir()
+    _make_trial_dir(
+        bad_runs, "t_null_model_llm",
+        judge_rec={
+            "trial_verdict": "ARCHIVE",
+            "genuine": False,
+            "judge_complete": True,
+            "judge_unknowns": 0,
+            "judge_method": JUDGE_METHOD_LLM,
+            "prompt_sha": prompt_sha256(),
+            "judge_model": None,
+            "posts": [{"verdict": "ARCHIVE"}],
+        },
+    )
+    rc_bad = aggregate.main(["--runs", str(bad_runs)])
+    captured_bad = capsys.readouterr()
+    assert rc_bad != 0
+    assert "1" in captured_bad.err and "unpinned" in captured_bad.err.lower()

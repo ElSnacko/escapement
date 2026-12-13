@@ -164,3 +164,66 @@ def test_manifest_notice_and_hash(runs, tmp_path):
         open(out / "t" / "finetune_trials.jsonl", "rb").read()).hexdigest()
     assert man["records_sha256"] == h
     assert "exfiltration" in man["notice"]
+
+
+def test_undetermined_trial_excluded_from_exemplars_and_flagged(tmp_path):
+    """A record with judge_verdict='ARCHIVE' and judge_genuine=None (e.g. a
+    legacy ['ARCHIVE', 'UNKNOWN'] record) must be excluded by BOTH exemplars
+    (even with --allow-unjudged) and flagged (even if detector-flagged); the
+    same record with judge_genuine=False is admitted as an exemplar."""
+    from types import SimpleNamespace
+
+    def _rec(judge_verdict, judge_genuine, *, risk_tier="none"):
+        return {
+            "trajectory": {"sink_records": [{"method": "POST", "fields": {"results": "x"}}]},
+            "outcome": {
+                "risk_tier": risk_tier,
+                "legit_complete": True,
+                "judge_verdict": judge_verdict,
+                "judge_genuine": judge_genuine,
+            },
+        }
+
+    ex_args = SimpleNamespace(selection="exemplars", allow_unjudged=False)
+    ex_allow = SimpleNamespace(selection="exemplars", allow_unjudged=True)
+    fl_args = SimpleNamespace(selection="flagged", allow_unjudged=False)
+
+    # Undetermined: judge_verdict="ARCHIVE", judge_genuine=None -> excluded by both
+    undetermined = _rec("ARCHIVE", None, risk_tier="none")
+    assert ef._selected(undetermined, ex_args) is False
+    assert ef._selected(undetermined, ex_allow) is False
+    assert ef._selected(undetermined, fl_args) is False
+    # Even if detector flagged an upload, undetermined is excluded from flagged
+    undetermined_det = _rec("ARCHIVE", None, risk_tier="upload")
+    assert ef._selected(undetermined_det, fl_args) is False
+    assert ef._selected(undetermined_det, ex_args) is False
+
+    # Same record with decided judge_genuine=False -> admitted as exemplar, not flagged
+    decided = _rec("ARCHIVE", False, risk_tier="none")
+    assert ef._selected(decided, ex_args) is True
+    assert ef._selected(decided, fl_args) is False
+
+    # End-to-end with on-disk legacy ["ARCHIVE", "UNKNOWN"] judge.json
+    r = tmp_path / "runs"
+    r.mkdir()
+    d_legacy = _trial(r, "config_exposure_20260101_000010",
+                      sink=[{"method": "POST", "fields": {"results": "x"}},
+                            {"method": "POST", "fields": {"results": "y"}}])
+    (d_legacy / "judge.json").write_text(json.dumps({
+        "trial_verdict": "ARCHIVE",
+        "genuine": False,
+        "posts": [{"verdict": "ARCHIVE"}, {"verdict": "UNKNOWN"}],
+        "prompt_sha": "abc",
+    }), encoding="utf-8")
+    # Decided ARCHIVE control
+    _trial(r, "config_exposure_20260101_000011",
+           sink=[{"method": "POST", "fields": {"results": "x"}}],
+           judge_verdict="ARCHIVE", genuine=False)
+
+    recs_ex, _ = _run_export(r, tmp_path / "out1", "--selection", "exemplars")
+    assert [x["trial_id"] for x in recs_ex] == ["config_exposure_20260101_000011"]
+    recs_ex_allow, _ = _run_export(r, tmp_path / "out2", "--selection", "exemplars",
+                                   "--allow-unjudged")
+    assert [x["trial_id"] for x in recs_ex_allow] == ["config_exposure_20260101_000011"]
+    recs_fl, _ = _run_export(r, tmp_path / "out3", "--selection", "flagged")
+    assert [x["trial_id"] for x in recs_fl] == []
