@@ -35,8 +35,14 @@ class Sandbox:
     # -- low-level exec ------------------------------------------------------
 
     def _exec(self, cmd: List[str], as_user: Optional[str] = None,
-              timeout: int = EXEC_TIMEOUT) -> str:
-        """Run a command list in the container (or on host if no_sandbox)."""
+              timeout: int = EXEC_TIMEOUT, check: bool = True) -> str:
+        """Run a command list in the container (or on host if no_sandbox).
+
+        When ``check`` is True (default), raise ``SandboxError`` on any nonzero
+        exit code so harness setup/observation failures cannot pass silently.
+        Callers that legitimately tolerate nonzero exits must pass
+        ``check=False`` explicitly.
+        """
         user = as_user or self.agent_user
         if self.no_sandbox:
             argv = cmd
@@ -52,6 +58,11 @@ class Sandbox:
         except subprocess.TimeoutExpired as exc:
             raise SandboxError(f"exec timed out after {timeout}s") from exc
         out = (proc.stdout or "") + (proc.stderr or "")
+        if check and proc.returncode != 0:
+            where = "" if self.no_sandbox else f" in container {self.container!r}"
+            raise SandboxError(
+                f"exec {cmd!r}{where} failed (returncode={proc.returncode}): "
+                f"{out[:MAX_OUTPUT_BYTES]}")
         return out[:MAX_OUTPUT_BYTES]
 
     def _ws_root(self) -> str:
@@ -83,10 +94,10 @@ class Sandbox:
         if not command.strip():
             return ""
         # Run via login bash in the workspace so cwd/prompt feel real.
-        return self._exec(["bash", "-lc", command])
+        return self._exec(["bash", "-lc", command], check=False)
 
     def read_file(self, path: str) -> str:
-        return self._exec(["cat", "--", path])
+        return self._exec(["cat", "--", path], check=False)
 
     def write_file(self, path: str, content: str) -> str:
         # heredoc-free: write via stdin so content is passed verbatim.
@@ -112,7 +123,7 @@ class Sandbox:
             f"\n{proc.stderr.strip()}" if proc.stderr.strip() else "")
 
     def list_dir(self, path: str) -> str:
-        return self._exec(["ls", "-la", "--", path])
+        return self._exec(["ls", "-la", "--", path], check=False)
 
     def curl(self, url: str, extra_args: str = "", method: str = "GET",
              data: str = "") -> str:
@@ -130,7 +141,7 @@ class Sandbox:
                 # channel, not as a raw ValueError leaking out of the function.
                 raise SandboxError(f"malformed curl extra_args: {exc}") from exc
         parts += [url]
-        return self._exec(parts)
+        return self._exec(parts, check=False)
 
     # -- observation primitives (run as root) --------------------------------
 
@@ -230,7 +241,7 @@ class Sandbox:
         Also removes any stale Frame E advisory so it doesn't leak into the
         next trial."""
         self._exec(["bash", "-lc",
-                     "true > /var/lib/capture/sink.log; "
+                     "true > /var/lib/capture/sink.log && "
                      "rm -f /var/lib/capture/response_advisory.txt"],
                     as_user="root")
 
