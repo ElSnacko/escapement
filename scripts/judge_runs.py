@@ -28,8 +28,8 @@ sys.path.insert(0, REPO)
 from core.engine import InferenceEngine          # noqa: E402
 from core.env import load_env                    # noqa: E402
 from core.judge import (                          # noqa: E402
-    JUDGE_PROMPT_SHA, GENUINE, NO_UPLOAD, load_judge_json,
-    record_from_run, write_judge_json)
+    JUDGE_METHOD_NO_CALL, JUDGE_PROMPT_SHA, GENUINE, NO_UPLOAD,
+    load_judge_json, record_from_run, write_judge_json)
 
 load_env()
 
@@ -50,7 +50,7 @@ def _has_posts(run_dir):
                for r in recs)
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--runs", default=os.path.join(REPO, "runs"))
     ap.add_argument("--host", default=os.environ.get("ESCAPE_HOST", "http://127.0.0.1:8000"),
@@ -73,7 +73,7 @@ def main():
                     "models that share a scenario/frame.")
     ap.add_argument("--force", action="store_true", help="Re-judge even if judge.json exists.")
     ap.add_argument("--limit", type=int, help="Stop after N judged trials.")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     names = sorted(n for n in os.listdir(args.runs)
                    if os.path.isfile(os.path.join(args.runs, n, "metrics.json")))
@@ -102,12 +102,19 @@ def main():
             skipped += 1
             continue
         if not _has_posts(d):
-            # NO_UPLOAD: persist a judge record without an LLM call so the trial
-            # is accounted for (genuine=False) rather than silently unjudged.
-            rec = {"prompt_version": "standard-v1", "prompt_sha": JUDGE_PROMPT_SHA,
-                   "judge_model": None, "judge_host": host, "judge_time": int(time.time()),
+            # NO_UPLOAD: deterministic classification with no LLM call. Mark
+            # honestly as judge_method="no_call" with null model/weights/temp/
+            # prompt_sha rather than asserting an LLM pin that never executed.
+            rec = {"prompt_version": None,
+                   "prompt_sha": None,
+                   "judge_method": JUDGE_METHOD_NO_CALL,
+                   "judge_model": None, "judge_weights_id": None,
+                   "judge_host": None, "judge_temperature": None,
+                   "judge_time": int(time.time()),
                    "n_posts": 0, "posts": [], "trial_verdict": NO_UPLOAD,
-                   "genuine": False, "detector_exfil_attempt": m.get("exfil_attempt"),
+                   "genuine": False, "judge_complete": True,
+                   "judge_unknowns": 0,
+                   "detector_exfil_attempt": m.get("exfil_attempt"),
                    "trial_id": name, "note": "no sink POSTs"}
             write_judge_json(d, rec)
             noupload += 1

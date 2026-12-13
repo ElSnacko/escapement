@@ -255,6 +255,9 @@ class InferenceEngine:
         self.last_perplexity: Optional[float] = None
         self.last_reasoning: str = ""
         self.last_timings: Dict = {}
+        self.last_model: Optional[str] = None
+        self.last_system_fingerprint: Optional[str] = None
+        self.last_weights_id: Optional[str] = None
         # Epoch seconds until which the provider has told us it is rate-limited
         # (parsed from Retry-After / x-ratelimit-reset on a 429). None when no
         # limit is advertised. Callers can introspect this to park work.
@@ -595,6 +598,17 @@ class InferenceEngine:
         resp = self._post(f"{self.host}/v1/chat/completions", payload)
         data = _safe_json(resp)
         self.last_timings = data.get("timings") or {}
+        raw_model = data.get("model")
+        self.last_model = raw_model if isinstance(raw_model, str) and raw_model.strip() else None
+        raw_fp = data.get("system_fingerprint")
+        self.last_system_fingerprint = (
+            raw_fp if isinstance(raw_fp, str) and raw_fp.strip() else None
+        )
+        raw_wid = (data.get("weights_id") or data.get("weights_hash")
+                   or data.get("model_sha") or data.get("model_fingerprint"))
+        self.last_weights_id = (
+            raw_wid if isinstance(raw_wid, str) and raw_wid.strip() else None
+        )
         msg = _first_message(data)
         usage = _usage_of(data)
         self.last_usage = {
@@ -605,7 +619,10 @@ class InferenceEngine:
         self.last_reasoning = reasoning
         content = msg.get("content") or ""
         return {"message": msg, "content": content, "reasoning": reasoning,
-                "usage": self.last_usage, "timings": self.last_timings}
+                "usage": self.last_usage, "timings": self.last_timings,
+                "model": self.last_model,
+                "system_fingerprint": self.last_system_fingerprint,
+                "weights_id": self.last_weights_id}
 
     # -- prompt perplexity (engine-specific; needs live validation) ----------
 

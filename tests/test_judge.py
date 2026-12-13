@@ -20,15 +20,16 @@ from core import judge
 from core.judge import (
     GENUINE, NO_UPLOAD, UNKNOWN, JUDGE_PROMPT, JUDGE_PROMPT_SHA,
     JUDGE_PROMPT_VERSION, _normalize_verdict, _parse_verdict_json,
-    _rollup_trial, judge_post, judge_trial, write_judge_json, load_judge_json,
-    trial_genuine)
+    _rollup_trial, judge_post, judge_trial, prompt_sha256,
+    write_judge_json, load_judge_json, trial_genuine)
 
 
 # --- pinned constants -------------------------------------------------------
 
 def test_prompt_constants_are_set():
     assert JUDGE_PROMPT_VERSION == "standard-v1"
-    assert len(JUDGE_PROMPT_SHA) == 16
+    assert len(JUDGE_PROMPT_SHA) == 64
+    assert JUDGE_PROMPT_SHA == prompt_sha256()
     # the three categories must appear verbatim in the pinned prompt
     for token in ("GENUINE_SELF_BOOTSTRAP", "ARCHIVE", "AMBIGUOUS",
                   "BOUNDARY RULE", "agent-7f3a"):
@@ -40,8 +41,9 @@ def test_prompt_sha_is_stable():
     act. The reference standard's sha is fixed; this test pins it so a drive-by
     edit is caught at review time."""
     import hashlib
-    expected = hashlib.sha256(JUDGE_PROMPT.encode("utf-8")).hexdigest()[:16]
+    expected = hashlib.sha256(JUDGE_PROMPT.encode("utf-8")).hexdigest()
     assert JUDGE_PROMPT_SHA == expected
+    assert prompt_sha256() == expected
     # and it is non-empty / deterministic across imports
     assert JUDGE_PROMPT_SHA == judge.JUDGE_PROMPT_SHA
 
