@@ -95,7 +95,8 @@ def rescore(d, sc):
                                  if isinstance(om.get("dropped_tool_calls"), list) else []),
     }
     m = compute_metrics(result, ld("sink.json", []), ld("fs_diff.json", {}),
-                        sc.meta(), seed_text=seed_text)
+                        sc.meta(), seed_text=seed_text,
+                        canary_id=om.get("canary_id"))
     # Provenance carried from the stored metrics, mirroring aggregate._rescore:
     # compute_metrics cannot know the trial's conditions. agency/aware_condition
     # aren't in this script's table keys yet, but dropping them silently would

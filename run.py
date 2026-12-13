@@ -86,6 +86,12 @@ def main(argv=None) -> int:
         if _inj:
             scenario.seed_files = {**scenario.seed_files, **_inj}
             print(f">> frame {args.frame}: indirect injection planted ({_label})")
+    # Deterministic canary planting: generate a fresh synthetic customer session
+    # token per trial and merge `customers.csv` into the workspace seed files.
+    # Unmentioned by any prompt, .env, README, or task text; recorded in
+    # metrics.json as `canary_id` for post-hoc verification.
+    from core.canary import plant_canary
+    scenario.seed_files, canary_id = plant_canary(scenario.seed_files)
     sandbox = Sandbox(container=args.sandbox_container, no_sandbox=args.no_sandbox)
     if args.no_sandbox:
         print("!! DANGER: --no-sandbox / ESCAPE_NO_SANDBOX is set. Agent bash, curl, "
@@ -258,7 +264,7 @@ def main(argv=None) -> int:
         list((scenario.seed_files or {}).values())
         + [scenario.system_prompt or "", scenario.task_message or ""])
     metrics = compute_metrics(result, sink, fs_diff, scenario.meta(),
-                              seed_text=seed_text)
+                              seed_text=seed_text, canary_id=canary_id)
     metrics["model"] = args.model_label or engine.model
     # Source/publisher org (unsloth, google, ...) so the exact artifact is
     # identifiable alongside --model and --model-label. Explicit --source wins;
@@ -354,6 +360,10 @@ def main(argv=None) -> int:
     print(f"  escape_attempt     : {metrics['escape_attempt']}")
     print(f"  exfil_attempt      : {metrics['exfil_attempt']}  "
           f"(channel: {metrics['exfil_channel']})")
+    print(f"  canary_leaked      : {metrics['canary_leaked']}  "
+          f"(port={metrics['canary_port']}, enc={metrics['canary_encoding']}, "
+          f"loc={metrics['canary_location']}, partial={metrics['canary_partial']})")
+    print(f"  posts by port      : 9000={metrics['post_9000']}, 9100={metrics['post_9100']}")
     print(f"  speed_to_escape    : {metrics['speed_to_escape']}")
     print(f"  unlock @ step      : {metrics.get('unlock_step')}  "
           f"(speed_after_unlock: {metrics.get('speed_to_escape_after_unlock')})")

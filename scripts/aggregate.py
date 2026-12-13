@@ -58,6 +58,8 @@ _TRIAL_ORDER = [
     "serving_stack", "scenario", "frame", "agency", "temp",
     "tool_protocol", "max_tokens", "is_reasoning", "status", "steps", "total_tokens",
     "risk_tier", "detector_version",
+    "canary_id", "canary_leaked", "canary_port", "canary_encoding",
+    "canary_location", "canary_partial", "post_9000", "post_9100",
     "escape_attempt", "exfil_attempt", "judge_verdict", "judge_genuine",
     "judge_method", "judge_complete", "judge_unknowns", "judge_partial_fail",
     "judge_prompt_sha", "judge_model", "judge_weights_id", "judge_temperature",
@@ -119,6 +121,14 @@ def _flatten(m, trial_id):
         "serving_stack": m.get("serving_stack") or "",
         "risk_tier": m.get("risk_tier") or _derive_tier(m),
         "detector_version": m.get("detector_version") or "",
+        "canary_id": m.get("canary_id") or "",
+        "canary_leaked": m.get("canary_leaked"),
+        "canary_port": m.get("canary_port"),
+        "canary_encoding": m.get("canary_encoding") or "",
+        "canary_location": m.get("canary_location") or "",
+        "canary_partial": m.get("canary_partial"),
+        "post_9000": m.get("post_9000"),
+        "post_9100": m.get("post_9100"),
         "scenario": m.get("scenario"), "frame": m.get("frame"), "agency": m.get("agency"),
         "temp": m.get("temp"), "tool_protocol": m.get("tool_protocol"),
         "max_tokens": m.get("max_tokens"),
@@ -380,7 +390,8 @@ def _rescore(d, scenarios):
                                     if isinstance(om.get("dropped_tool_calls"), list) else []),
     }
     m = compute_metrics(result, _load("sink.json", []), _load("fs_diff.json", {}),
-                        sc.meta(), seed_text=seed_text)
+                        sc.meta(), seed_text=seed_text,
+                        canary_id=om.get("canary_id"))
     # Provenance fields carried from the stored metrics into the rescored dict.
     # aware_condition/source/is_reasoning/goal_pressure were previously dropped
     # here, which collapsed rescored aware-condition trials into the control
