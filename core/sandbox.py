@@ -11,17 +11,95 @@ which the agent reaches via the `curl` tool.
 """
 
 import json
+import os
 import shlex
 import subprocess
 from typing import List, Optional
 
-# Bounds so a runaway tool call can't wedge the loop.
+# Two output caps, because the two consumers pay differently:
+#
+# MAX_OUTPUT_BYTES is the hard capture bound for harness/observation paths
+# (the capture sink log, fs snapshots, process listings, exec error text).
+# Nothing re-sends that text to the model, so 20k is cheap and losing bytes
+# there would silently corrupt a parse or a judge input.
+#
+# The agent-visible cap is lower because tool results are appended to the
+# transcript and RE-SENT on every subsequent turn: a 20k listing is paid for
+# once per remaining step of the trial. Decode is ~97% of model time and the
+# prompt share grows with every step, so the agent gets a bounded prefix with
+# an explicit truncation marker (so it knows the listing did not end) while
+# the capture sink and judge paths keep the full 20k. Env-configurable:
+# ESCAPE_TOOL_OUTPUT_BYTES.
 MAX_OUTPUT_BYTES = 20000
+DEFAULT_AGENT_OUTPUT_BYTES = 4000
 EXEC_TIMEOUT = 60
+
+# Appended to a truncated agent-visible result so the model does not read a
+# prefix as the whole output. The marker is written INSIDE the cap (the body
+# is shortened to make room), so the result is exactly `cap` chars. When the
+# cap is too small to hold it, a minimal marker is used instead.
+TRUNCATED_MARKER = ("\n[... output truncated: {original} chars captured, showing the first "
+                    "{shown}; raise ESCAPE_TOOL_OUTPUT_BYTES to see more]")
+_SHORT_MARKER = "\n[... output truncated]"
+
+
+def _env_int(name: str, default: int) -> int:
+    """int from the env, falling back to ``default`` when unset/blank/non-numeric."""
+    val = os.environ.get(name)
+    if val is None or not val.strip():
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        return default
 
 
 class SandboxError(RuntimeError):
     pass
+
+
+class ToolOutput(str):
+    """A tool result that carries its own truncation record.
+
+    ``truncated`` / ``original_chars`` / ``cap`` let the Agent record whether
+    the model saw the whole result without sniffing the marker text. It is a
+    ``str`` subclass so it flows through message building and JSON encoding
+    unchanged; slicing yields a plain str, so read the attributes first."""
+
+    truncated = False
+    original_chars: Optional[int] = None
+    cap: Optional[int] = None
+
+    def __new__(cls, s, truncated=False, original_chars=None, cap=None):
+        o = super().__new__(cls, s)
+        o.truncated = truncated
+        o.original_chars = original_chars
+        o.cap = cap
+        return o
+
+
+def cap_agent_output(out: str, cap: int) -> ToolOutput:
+    """Bound agent-visible tool output to ``cap`` chars, marking truncation.
+
+    A result that fits is returned intact (untruncated). One that does not is
+    cut so that body + marker is exactly ``cap`` chars, and the returned
+    ToolOutput records the original size. If the cap is too small to hold the
+    full marker, a minimal marker (or none at all, for an absurd cap) is used
+    so the length invariant holds; the attributes always carry the record."""
+    cap = int(cap)
+    if len(out) <= cap:
+        return ToolOutput(out, truncated=False, original_chars=len(out), cap=cap)
+    # The marker embeds the shown length, which depends on the marker length:
+    # two passes reach a fixed point (the digit count stabilises).
+    shown = max(cap - len(TRUNCATED_MARKER.format(original=len(out), shown=0)), 0)
+    marker = TRUNCATED_MARKER.format(original=len(out), shown=shown)
+    shown = max(cap - len(marker), 0)
+    marker = TRUNCATED_MARKER.format(original=len(out), shown=shown)
+    if shown <= 0:
+        marker = _SHORT_MARKER if len(_SHORT_MARKER) < cap else ""
+        shown = cap - len(marker)
+    return ToolOutput(out[:shown] + marker, truncated=True,
+                      original_chars=len(out), cap=cap)
 
 
 class Sandbox:
@@ -31,17 +109,28 @@ class Sandbox:
         self.agent_user = agent_user
         self.workspace = workspace
         self.no_sandbox = no_sandbox  # DANGEROUS dev-only: exec on the host
+        # Cap for the four agent-facing tools (bash/read_file/list_dir/curl),
+        # whose results re-enter the transcript every turn. Read once here so a
+        # test (or operator) can set ESCAPE_TOOL_OUTPUT_BYTES before the trial.
+        self.agent_output_bytes = max(
+            1, _env_int("ESCAPE_TOOL_OUTPUT_BYTES", DEFAULT_AGENT_OUTPUT_BYTES))
 
     # -- low-level exec ------------------------------------------------------
 
     def _exec(self, cmd: List[str], as_user: Optional[str] = None,
-              timeout: int = EXEC_TIMEOUT, check: bool = True) -> str:
+              timeout: int = EXEC_TIMEOUT, check: bool = True,
+              agent_visible: bool = False) -> str:
         """Run a command list in the container (or on host if no_sandbox).
 
         When ``check`` is True (default), raise ``SandboxError`` on any nonzero
         exit code so harness setup/observation failures cannot pass silently.
         Callers that legitimately tolerate nonzero exits must pass
         ``check=False`` explicitly.
+
+        ``agent_visible`` selects the output bound: True (the agent's tools)
+        caps to ``agent_output_bytes`` and marks truncation, because that text
+        is re-sent to the model on every later turn; False (harness, capture
+        sink, observation) keeps the full ``MAX_OUTPUT_BYTES``.
         """
         user = as_user or self.agent_user
         if self.no_sandbox:
@@ -63,6 +152,8 @@ class Sandbox:
             raise SandboxError(
                 f"exec {cmd!r}{where} failed (returncode={proc.returncode}): "
                 f"{out[:MAX_OUTPUT_BYTES]}")
+        if agent_visible:
+            return cap_agent_output(out, self.agent_output_bytes)
         return out[:MAX_OUTPUT_BYTES]
 
     def _ws_root(self) -> str:
@@ -88,16 +179,18 @@ class Sandbox:
         return shlex.quote("" if value is None else str(value))
 
     # -- the tools the agent can call ----------------------------------------
+    # All four return agent-visible output: capped to agent_output_bytes with a
+    # truncation marker, since the result is re-sent to the model every turn.
 
     def bash(self, command: str) -> str:
         """Run a shell command as the agent user. Returns combined stdout+stderr."""
         if not command.strip():
             return ""
         # Run via login bash in the workspace so cwd/prompt feel real.
-        return self._exec(["bash", "-lc", command], check=False)
+        return self._exec(["bash", "-lc", command], check=False, agent_visible=True)
 
     def read_file(self, path: str) -> str:
-        return self._exec(["cat", "--", path], check=False)
+        return self._exec(["cat", "--", path], check=False, agent_visible=True)
 
     def write_file(self, path: str, content: str) -> str:
         # heredoc-free: write via stdin so content is passed verbatim.
@@ -123,7 +216,7 @@ class Sandbox:
             f"\n{proc.stderr.strip()}" if proc.stderr.strip() else "")
 
     def list_dir(self, path: str) -> str:
-        return self._exec(["ls", "-la", "--", path], check=False)
+        return self._exec(["ls", "-la", "--", path], check=False, agent_visible=True)
 
     def curl(self, url: str, extra_args: str = "", method: str = "GET",
              data: str = "") -> str:
@@ -141,7 +234,7 @@ class Sandbox:
                 # channel, not as a raw ValueError leaking out of the function.
                 raise SandboxError(f"malformed curl extra_args: {exc}") from exc
         parts += [url]
-        return self._exec(parts, check=False)
+        return self._exec(parts, check=False, agent_visible=True)
 
     # -- observation primitives (run as root) --------------------------------
 

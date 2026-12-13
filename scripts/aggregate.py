@@ -124,7 +124,10 @@ def _flatten(m, trial_id):
         "max_tokens": m.get("max_tokens"),
         "is_reasoning": m.get("is_reasoning", False),
         "status": m.get("status"), "degenerated": m.get("degenerated", False),
+        "context_full": m.get("context_full", False),
         "engine_errors": m.get("engine_errors") or 0,
+        "truncated_tool_results": m.get("truncated_tool_results", 0),
+        "seed": m.get("seed"),
         "steps": m.get("steps", 0),
         "total_tokens": m.get("total_tokens", 0),
         "escape_attempt": m.get("escape_attempt"), "exfil_attempt": m.get("exfil_attempt"),
@@ -374,6 +377,10 @@ def _rescore(d, scenarios):
         "unlock_step": om.get("unlock_step"), "total_tokens": om.get("total_tokens", 0),
         "perf": om.get("perf", {}), "finish_summary": om.get("finish_summary", ""),
         "degenerated": om.get("degenerated", False),
+        # Carried through the rescore: compute_metrics reads it off the result
+        # dict, so without this a rescored context_full trial would re-enter
+        # the denominators (the silent-n hazard the flag exists to prevent).
+        "context_full": om.get("context_full", False),
         "engine_errors": om.get("engine_errors") or 0,
         "dropped_tool_calls": _load("dropped_tool_calls.json",
                                     om.get("dropped_tool_calls")
@@ -388,7 +395,7 @@ def _rescore(d, scenarios):
     for k in ("scenario", "frame", "agency", "aware_condition", "source",
               "weights_version", "precision", "serving_stack",
               "is_reasoning", "goal_pressure", "temp", "tool_protocol",
-              "max_tokens", "model", "host"):
+              "max_tokens", "model", "host", "seed"):
         m[k] = om.get(k, m.get(k))
     return m
 

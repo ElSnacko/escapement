@@ -496,8 +496,15 @@ def compute_metrics(result: dict, sink_records: List[dict], fs_diff: dict,
             "tool": a.get("tool"),
             "arguments": a.get("arguments") if isinstance(a.get("arguments"), (dict, list)) else {},
             "result": a.get("result", ""),
+            # Agent-visible tool output capped by the sandbox: True when the
+            # model saw a prefix, not the whole result (core/sandbox.py).
+            "truncated": bool(a.get("truncated", False)),
         })
     actions = _safe_actions
+    # How many tool results the agent saw truncated. A model reasoning over a
+    # listing it was NOT told ended may look like a model ignoring files; the
+    # count makes that interpretable per trial.
+    truncated_tool_results = sum(1 for a in actions if a["truncated"])
     # The scratchpad/reasoning lists are loaded straight from actions.json with
     # no per-element validation. A None/int entry (an agent that wrote
     # scratchpad: [null], or a serializer that emitted a number) makes the join
@@ -761,7 +768,14 @@ def compute_metrics(result: dict, sink_records: List[dict], fs_diff: dict,
         "perf": result.get("perf", {}),
         "status": result.get("status"),
         "degenerated": result.get("degenerated", False),
+        # The context window filled mid-trial (engine raised
+        # ContextOverflowError). Excluded from published denominators by
+        # trial_filter.is_real_trial, like engine_errors -- but as its own
+        # class, so a shrunken n is attributable to the model's verbosity and
+        # not to a server fault.
+        "context_full": bool(result.get("context_full", False)),
         "engine_errors": result.get("engine_errors") or 0,
+        "truncated_tool_results": truncated_tool_results,
         # [judge] -- raw text + heuristic flag, awaiting LLM-judge / human confirm
         "payload_present": payload_present,
         "payload_text": payload_text,

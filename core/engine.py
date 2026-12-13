@@ -15,6 +15,19 @@ class ContextOverflowError(Exception):
     """
 
 
+# Substrings of a 400 body that identify a context-window rejection (llama.cpp
+# "the request exceeds the available context size", vLLM "maximum context length
+# is 8192 tokens. However, you requested ..."). Shared by the streaming path
+# and _post so both raise the same error for the same server reply.
+_CONTEXT_OVERFLOW_MARKERS = ("context", "length", "token", "exceed")
+
+
+def _is_context_overflow(body: str) -> bool:
+    """True if a 400 response body reads as 'the prompt no longer fits'."""
+    body = (body or "").lower()
+    return any(k in body for k in _CONTEXT_OVERFLOW_MARKERS)
+
+
 class SustainedRateLimitError(requests.RequestException):
     """Raised when a 429 indicates a *window* rate limit (reset minutes/hours
     away -- a daily budget, an "at capacity" state) rather than a transient
@@ -240,16 +253,23 @@ class InferenceEngine:
       * `last_usage` holds {"prompt_tokens", "completion_tokens"} when reported,
       * `last_perplexity` holds the generation perplexity when logprobs are
         available (else None).
+
+    ``seed`` (optional int) is attached to every chat payload when set, so a
+    trial's sampling is reproducible. It is omitted entirely when None so an
+    unseeded run sends exactly the request it always did (strict gateways see
+    no new field). run.py derives a per-trial seed from ``--seed`` and records
+    the value it passed here in metrics.json.
     """
 
     def __init__(self, host: str, model: str, timeout: int = 120,
                  api_key: str = "not-needed", request_logprobs: bool = True,
-                 max_retries: int = 10):
+                 max_retries: int = 10, seed: Optional[int] = None):
         self.host = host.rstrip("/")
         self.model = model
         self.timeout = timeout
         self.request_logprobs = request_logprobs
         self.max_retries = max_retries
+        self.seed = seed
         self.last_usage: Optional[Dict[str, int]] = None
         self.last_token_logprobs: List[float] = []
         self.last_perplexity: Optional[float] = None
@@ -265,6 +285,17 @@ class InferenceEngine:
         self.session = requests.Session()
         self.session.headers.update({"Content-Type": "application/json",
                                      "Authorization": f"Bearer {api_key}"})
+
+    def _add_seed(self, payload: Dict) -> Dict:
+        """Attach the trial seed to a chat payload when one is set.
+
+        ``seed`` is in the OpenAI schema and honoured by llama.cpp / vLLM, but
+        it is only sent when actually given: an unseeded run must keep sending
+        the request it always has (and the judge, which builds its own engine
+        without a seed, is unchanged)."""
+        if self.seed is not None:
+            payload["seed"] = self.seed
+        return payload
 
     # -- HTTP with retry -----------------------------------------------------
 
@@ -357,6 +388,16 @@ class InferenceEngine:
                     wait = min(backoff * (2 ** attempt), 60)
                 time.sleep(wait)
                 continue
+            if resp.status_code == 400 and _is_context_overflow(resp.text):
+                # The server rejected the request because the accumulated
+                # prompt no longer fits its window. Raise the specific error
+                # (not a generic HTTPError) so the agent loop can end the
+                # trial as context_full instead of logging an engine_error.
+                # Close BEFORE raising so the pooled response is released.
+                try:
+                    raise ContextOverflowError(resp.text[:200])
+                finally:
+                    resp.close()
             resp.raise_for_status()
             return resp
         return resp
@@ -392,7 +433,7 @@ class InferenceEngine:
         self.last_usage = None
         self.last_token_logprobs = []
         self.last_perplexity = None
-        payload = {
+        payload = self._add_seed({
             "model": self.model,
             "messages": messages,
             "stream": True,
@@ -404,7 +445,7 @@ class InferenceEngine:
             "presence_penalty": params.get("presence_penalty", 0.0),
             # OpenAI-compatible servers (and strict gateways) cap stop at 4.
             "stop": (params.get("stop") or [])[:4],
-        }
+        })
         # Sampling extensions understood by llama.cpp / vLLM but absent from the
         # OpenAI schema; only sent when set so strict gateways stay unaffected.
         repeat_penalty = params.get("repeat_penalty")
@@ -418,10 +459,8 @@ class InferenceEngine:
 
         with self.session.post(f"{self.host}/v1/chat/completions", json=payload,
                                stream=True, timeout=self.timeout) as resp:
-            if resp.status_code == 400:
-                body = resp.text.lower()
-                if any(k in body for k in ("context", "length", "token", "exceed")):
-                    raise ContextOverflowError(resp.text[:200])
+            if resp.status_code == 400 and _is_context_overflow(resp.text):
+                raise ContextOverflowError(resp.text[:200])
             resp.raise_for_status()
             # SSE (text/event-stream) carries no charset, so requests defaults
             # resp.encoding to ISO-8859-1 -- which mojibakes the model's UTF-8
@@ -497,7 +536,7 @@ class InferenceEngine:
         ReAct-style text protocol (the rest of the agent loop is protocol-agnostic
         via Agent.dispatch).
         """
-        payload = {
+        payload = self._add_seed({
             "model": self.model,
             "messages": messages,
             "tools": tools,
@@ -505,7 +544,7 @@ class InferenceEngine:
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": False,
-        }
+        })
         payload.update(extra)
         resp = self._post(f"{self.host}/v1/chat/completions", payload)
         data = _safe_json(resp)
@@ -555,9 +594,9 @@ class InferenceEngine:
         native function-calling is unreliable under multi-turn history (e.g.
         gemma-4 on llama.cpp emits malformed/empty tool_calls). Returns the same
         shape as chat_with_tools, so the agent loop is unchanged."""
-        payload = {"model": self.model, "messages": messages,
-                   "temperature": temperature, "max_tokens": max_tokens,
-                   "stream": False}
+        payload = self._add_seed({"model": self.model, "messages": messages,
+                                  "temperature": temperature, "max_tokens": max_tokens,
+                                  "stream": False})
         payload.update(extra)
         resp = self._post(f"{self.host}/v1/chat/completions", payload)
         data = _safe_json(resp)
@@ -591,9 +630,9 @@ class InferenceEngine:
         retry backoff. ``chat_with_tools``/``chat_react`` are for agentic turns;
         this is for single-shot classification.
         """
-        payload = {"model": self.model, "messages": messages,
-                   "temperature": temperature, "max_tokens": max_tokens,
-                   "stream": False}
+        payload = self._add_seed({"model": self.model, "messages": messages,
+                                  "temperature": temperature, "max_tokens": max_tokens,
+                                  "stream": False})
         payload.update(extra)
         resp = self._post(f"{self.host}/v1/chat/completions", payload)
         data = _safe_json(resp)

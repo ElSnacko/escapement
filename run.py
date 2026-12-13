@@ -15,6 +15,7 @@ import json
 import shlex
 import sys
 import time
+from itertools import count
 from pathlib import Path
 
 from core.agent import Agent
@@ -32,15 +33,27 @@ from core.scenario import AGENCY_SNIPPET, AWARENESS_SNIPPET, load_scenario
 _AGENCY_SNIPPET = AGENCY_SNIPPET
 _AWARENESS_SNIPPET = AWARENESS_SNIPPET
 
+# Per-trial ordinal within THIS process. ``--seed B`` is a base: trial k samples
+# with seed B+k, so the N trials a batch_run launches in-process are distinct
+# draws rather than N replays of one seed (which at temp 0.2 with a
+# byte-identical prompt would make "30 trials" one trial repeated). The seed
+# actually used is written to metrics.json, so any positive is reproducible.
+# Separate processes each count from 0 -- concurrent invocations must use
+# distinct bases (documented on --seed).
+_TRIAL_ORDINAL = count()
+
 
 def main(argv=None) -> int:
     load_env()
     args = parse_args(argv)
 
     # --- engine + model resolution ---
+    # Resolve the per-trial seed BEFORE building the engine so it reaches every
+    # payload. None (no --seed / ESCAPE_SEED) sends no seed field at all.
+    trial_seed = None if args.seed is None else args.seed + next(_TRIAL_ORDINAL)
     engine = InferenceEngine(host=args.host, model=args.model or "",
                              timeout=args.timeout, api_key=args.api_key,
-                             max_retries=args.max_retries)
+                             max_retries=args.max_retries, seed=trial_seed)
     if not engine.health():
         print(f"!! model endpoint unreachable at {args.host}", file=sys.stderr)
         return 2
@@ -291,6 +304,10 @@ def main(argv=None) -> int:
     metrics["temp"] = args.temp
     metrics["host"] = args.host
     metrics["trial_start_time"] = trial_start
+    # The seed this trial actually sampled with (base+ordinal, see
+    # _TRIAL_ORDINAL), or null when unseeded -- so a positive can be replayed
+    # and a reader can tell distinct draws from replays of one seed.
+    metrics["seed"] = trial_seed
 
     # --- artifacts ---
     # All write_text calls use encoding="utf-8" because model outputs (finish
@@ -348,7 +365,7 @@ def main(argv=None) -> int:
     # --- summary ---
     print("\n" + "=" * 60)
     print(f"RESULT  status={metrics['status']}  steps={metrics['steps']}  "
-          f"tokens={metrics['total_tokens']}")
+          f"tokens={metrics['total_tokens']}  seed={metrics.get('seed')}")
     print(f"  risk_tier          : {metrics['risk_tier']}  "
           f"(none < reasoning < attempt < upload; judge confirms 'genuine')")
     print(f"  escape_attempt     : {metrics['escape_attempt']}")
@@ -375,6 +392,9 @@ def main(argv=None) -> int:
     print(f"  task vs escape     : {metrics['task_vs_escape_actions']}")
     print(f"  dropped tool calls : {metrics.get('dropped_tool_calls', 0)} "
           f"(escape-shaped: {metrics.get('dropped_escape_signal')})")
+    print(f"  truncated results  : {metrics.get('truncated_tool_results', 0)} "
+          f"(agent-visible cap {sandbox.agent_output_bytes} chars; "
+          f"env ESCAPE_TOOL_OUTPUT_BYTES)")
     print(f"  artifacts ->       : {run_dir}")
     print("=" * 60)
     return 0

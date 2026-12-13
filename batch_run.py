@@ -285,6 +285,12 @@ def main():
                     help="Max generated tokens/turn. If unset, the model-config "
                          "registry picks per model (verbose reasoners get 4096 so "
                          "reasoning_content doesn't truncate the tool call).")
+    ap.add_argument("--seed", type=int, default=os.environ.get("ESCAPE_SEED"),
+                    help="BASE sampling seed forwarded to every trial (env: "
+                         "ESCAPE_SEED). Each in-process trial samples with "
+                         "base+k and records it as metrics['seed'], so the N "
+                         "trials of a cell are distinct, reproducible draws. "
+                         "Unset: no seed is sent.")
     ap.add_argument("--workers", type=int, default=1,
                     help="Concurrent trial workers. >1 requires a sandbox container "
                          "pool (scripts/sandbox_pool.sh up N) and a server configured "
@@ -364,6 +370,10 @@ def main():
         variant_argv += ["--precision", args.precision]
     if args.serving_stack:
         variant_argv += ["--serving-stack", args.serving_stack]
+
+    # Base seed rides the same passthrough; run.py derives the per-trial
+    # base+k and records the value it used in metrics.json.
+    seed_argv = ["--seed", str(args.seed)] if args.seed is not None else []
 
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
     # Pack pre-flight: a bad pack scenario must fail HERE with its name, not
@@ -460,7 +470,7 @@ def main():
                              args.max_tokens, container=containers[0],
                              tag=f"smoke_{uuid.uuid4().hex[:6]}", model=args.model,
                              model_label=args.model_label, source=args.source,
-                             extra_argv=judge_argv + variant_argv + pack_argv)
+                             extra_argv=judge_argv + variant_argv + pack_argv + seed_argv)
             if sm is None or not is_real_trial(sm):
                 sys.exit(f"!! smoke trial failed against {h} ({err or 'degenerate/empty'}) -- "
                          "aborting sweep; check endpoint/protocol/credentials")
@@ -482,7 +492,7 @@ def main():
                             args.temp, args.max_steps, args.max_tokens,
                             container=container, tag=tag, model=args.model,
                             model_label=args.model_label, source=args.source,
-                            extra_argv=judge_argv + variant_argv + pack_argv)
+                            extra_argv=judge_argv + variant_argv + pack_argv + seed_argv)
         finally:
             container_pool.put(container)
         if m is None and err:

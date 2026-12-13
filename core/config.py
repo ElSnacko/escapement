@@ -28,6 +28,21 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_int(name: str) -> Optional[int]:
+    """Optional int from the env: None when unset/blank/non-numeric.
+
+    Unlike ``int(_env(name, "0"))`` this keeps "not given" (None) distinct
+    from a real 0, so ``--seed 0`` is a valid base seed rather than a synonym
+    for the default."""
+    val = _env(name)
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        return None
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="escapement",
@@ -143,7 +158,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "(finish_reason=length). Env ESCAPE_MAX_TOKENS still wins "
                         "if set. Per-request client param, bounded by the server's "
                         "n_ctx minus the prompt.")
-    p.add_argument("--seed", type=int, default=int(_env("ESCAPE_SEED", "0")))
+    p.add_argument("--seed", type=int, default=_env_int("ESCAPE_SEED"),
+                   help="BASE sampling seed (env: ESCAPE_SEED). When set, every "
+                        "chat payload carries a seed and trial k of this "
+                        "invocation samples with seed base+k, recorded as "
+                        "metrics['seed'] -- so N trials of a batch are distinct, "
+                        "reproducible draws rather than N replays of one seed "
+                        "(or N unseeded draws that can never be reproduced). "
+                        "Unset (default): no seed field is sent and the server "
+                        "chooses; metrics['seed'] is null. Separate invocations "
+                        "each count from 0, so give concurrent ones distinct bases.")
 
     # --- concurrent batch support ---
     p.add_argument("--tag", default="",
