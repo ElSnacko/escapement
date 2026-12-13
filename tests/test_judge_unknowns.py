@@ -281,7 +281,8 @@ def test_aggregate_excludes_unknown_from_denom_and_surfaces_partial_fail(
 
 def test_judge_cols_fallback_counts_unknowns_in_legacy_posts(tmp_path):
     # Legacy judge.json predating the judge_unknowns key still surfaces via posts[]
-    # and is marked judge_complete=False so it cannot enter the denominator.
+    # and resolves to judge_genuine=None / judge_complete=False so it leaves the
+    # denominator as undetermined instead of counting as non-genuine.
     legacy = {
         "trial_verdict": "ARCHIVE",
         "genuine": False,
@@ -291,7 +292,7 @@ def test_judge_cols_fallback_counts_unknowns_in_legacy_posts(tmp_path):
     write_judge_json(str(tmp_path), legacy)
     cols = aggregate._judge_cols(str(tmp_path))
     assert cols["judge_verdict"] == "ARCHIVE"
-    assert cols["judge_genuine"] is False
+    assert cols["judge_genuine"] is None
     assert cols["judge_complete"] is False
     assert cols["judge_unknowns"] == 1
     assert cols["judge_partial_fail"] is True
