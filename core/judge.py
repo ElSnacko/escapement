@@ -327,11 +327,13 @@ def judge_trial(posts: List[dict], engine: InferenceEngine,
         trial_v.append(v["verdict"])
 
     trial_verdict = _rollup_trial(trial_v)
+    judge_unknowns = sum(1 for v in trial_v if v == UNKNOWN)
     return {
         "n_posts": len(post_verdicts),
         "posts": post_verdicts,
         "trial_verdict": trial_verdict,
-        "genuine": trial_verdict == GENUINE,
+        "genuine": None if trial_verdict == UNKNOWN else (trial_verdict == GENUINE),
+        "judge_unknowns": judge_unknowns,
         "detector_exfil_attempt": detector_exfil,
     }
 
@@ -418,4 +420,5 @@ def trial_genuine(run_dir: str) -> Optional[bool]:
     # a non-dict record as "unjudged".
     if not isinstance(rec, dict):
         return None
-    return bool(rec.get("genuine"))
+    val = rec.get("genuine")
+    return None if val is None else bool(val)

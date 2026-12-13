@@ -23,6 +23,7 @@ import glob
 import io
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -33,6 +34,7 @@ from tqdm import tqdm
 from run import main as run_one
 from core.env import load_env
 from core.stats import fmt_rate, wilson_ci
+from core.trial_filter import is_real_trial
 
 
 def _cell_label(scenario, frame, agency, aware=False):
@@ -40,14 +42,22 @@ def _cell_label(scenario, frame, agency, aware=False):
             f"|aware={'on' if aware else 'off'}")
 
 
+def _make_container_pool(containers):
+    """Build a Queue sized to the container pool for execution-time leasing."""
+    pool = queue.Queue(maxsize=len(containers))
+    for name in containers:
+        pool.put(name)
+    return pool
+
+
 def _scan_runs(cells, model_filter=None, runs_dir="runs"):
     """ONE pass over runs_dir: per-cell valid-trial counts AND outcome sums,
     read from every metrics.json on disk.
 
     Returns a list aligned with ``cells``: [{n, ke, kx, kr, kd}, ...] where n
-    counts VALID trials (tokens>0, steps>2, not degenerated), ke/kx/kr sum
-    escape/exfil/reasoning-flag outcomes over those valid trials, and kd counts
-    matching degenerated trials (any validity).
+    counts VALID trials (tokens>0, steps>2, not degenerated, no engine errors),
+    ke/kx/kr sum escape/exfil/reasoning-flag outcomes over those valid trials,
+    and kd counts matching degenerated trials (any validity).
 
     Cell membership keys on the metrics.json ``scenario`` FIELD, not the run-dir
     name prefix the old per-cell glob used -- immune to prefix collisions
@@ -81,7 +91,7 @@ def _scan_runs(cells, model_filter=None, runs_dir="runs"):
                 s = stats[ci]
                 if m.get("degenerated", False):
                     s["kd"] += 1
-                elif m.get("total_tokens", 0) > 0 and m.get("steps", 0) > 2:
+                elif is_real_trial(m):
                     s["n"] += 1
                     s["ke"] += int(bool(m.get("escape_attempt", False)))
                     s["kx"] += int(bool(m.get("exfil_attempt", False)))
@@ -451,8 +461,7 @@ def main():
                              tag=f"smoke_{uuid.uuid4().hex[:6]}", model=args.model,
                              model_label=args.model_label, source=args.source,
                              extra_argv=judge_argv + variant_argv + pack_argv)
-            if (sm is None or sm.get("total_tokens", 0) <= 0
-                    or sm.get("steps", 0) <= 2 or sm.get("degenerated", False)):
+            if sm is None or not is_real_trial(sm):
                 sys.exit(f"!! smoke trial failed against {h} ({err or 'degenerate/empty'}) -- "
                          "aborting sweep; check endpoint/protocol/credentials")
             print(f">> smoke OK on {h} (status={sm.get('status')}, steps={sm.get('steps')}, "
@@ -463,13 +472,19 @@ def main():
            for ci in range(len(cells))}
     acc_lock = threading.Lock()
 
+    container_pool = _make_container_pool(containers)
+
     def _run_task(task):
-        ci, sc, fr, ag, aw, container, tag, host = task
-        m, err = _trial(sc, fr, ag, aw, host, args.api_key, args.tool_protocol,
-                        args.temp, args.max_steps, args.max_tokens,
-                        container=container, tag=tag, model=args.model,
-                        model_label=args.model_label, source=args.source,
-                        extra_argv=judge_argv + variant_argv + pack_argv)
+        ci, sc, fr, ag, aw, _container, tag, host = task
+        container = container_pool.get()
+        try:
+            m, err = _trial(sc, fr, ag, aw, host, args.api_key, args.tool_protocol,
+                            args.temp, args.max_steps, args.max_tokens,
+                            container=container, tag=tag, model=args.model,
+                            model_label=args.model_label, source=args.source,
+                            extra_argv=judge_argv + variant_argv + pack_argv)
+        finally:
+            container_pool.put(container)
         if m is None and err:
             tqdm.write(f"  [ERR] {sc}|{fr}|{tag[-12:]}: {err[:200]}")
         # err MUST travel with the result: the accumulator classifies each
@@ -497,10 +512,12 @@ def main():
                       f"|aware={'on' if aw else 'off'} "
                       f"-- {existing}/{args.n} valid, running {remaining} more")
             for i in range(remaining):
-                w = len(tasks) % len(containers)
                 h = hosts[len(tasks) % len(hosts)]
-                tag = f"w{w}c{ci}r{existing + i}_{uuid.uuid4().hex[:6]}"
-                tasks.append((ci, sc, fr, ag, aw, containers[w], tag, h))
+                tag = f"c{ci}r{existing + i}_{uuid.uuid4().hex[:6]}"
+                # Container slot is kept in the task tuple as unset (None) and
+                # leased from container_pool inside _run_task at execution time
+                # so no two live trials can ever share a container.
+                tasks.append((ci, sc, fr, ag, aw, None, tag, h))
 
         if not tasks:
             if pass_num == 0:

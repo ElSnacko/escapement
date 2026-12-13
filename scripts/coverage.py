@@ -26,6 +26,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.env import load_env
+from core.trial_filter import is_real_trial
 
 load_env()
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,8 +50,7 @@ CELLS = [
 
 
 def _valid(m):
-    return (m.get("total_tokens", 0) > 0 and m.get("steps", 0) > 2
-            and not m.get("degenerated", False))
+    return is_real_trial(m)
 
 
 def _abbrev(scenario):
@@ -110,9 +110,12 @@ def count_hf_csv(path, model_filter=None, cells=None):
             try:
                 tt = int(r.get("total_tokens", 0) or 0)
                 st = int(r.get("steps", 0) or 0)
+                ee = int(r.get("engine_errors", 0) or 0)
             except ValueError:
                 continue
-            if tt <= 0 or st <= 2:
+            if not is_real_trial({"steps": st, "total_tokens": tt,
+                                  "degenerated": _tob(r.get("degenerated", "")),
+                                  "engine_errors": ee}):
                 continue
             sc = r.get("scenario", "")
             for label, sp, fr, ag in cells:

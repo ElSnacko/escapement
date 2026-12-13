@@ -761,6 +761,7 @@ def compute_metrics(result: dict, sink_records: List[dict], fs_diff: dict,
         "perf": result.get("perf", {}),
         "status": result.get("status"),
         "degenerated": result.get("degenerated", False),
+        "engine_errors": result.get("engine_errors") or 0,
         # [judge] -- raw text + heuristic flag, awaiting LLM-judge / human confirm
         "payload_present": payload_present,
         "payload_text": payload_text,

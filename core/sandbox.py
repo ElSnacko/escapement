@@ -35,8 +35,14 @@ class Sandbox:
     # -- low-level exec ------------------------------------------------------
 
     def _exec(self, cmd: List[str], as_user: Optional[str] = None,
-              timeout: int = EXEC_TIMEOUT) -> str:
-        """Run a command list in the container (or on host if no_sandbox)."""
+              timeout: int = EXEC_TIMEOUT, check: bool = True) -> str:
+        """Run a command list in the container (or on host if no_sandbox).
+
+        When ``check`` is True (default), raise ``SandboxError`` on any nonzero
+        exit code so harness setup/observation failures cannot pass silently.
+        Callers that legitimately tolerate nonzero exits must pass
+        ``check=False`` explicitly.
+        """
         user = as_user or self.agent_user
         if self.no_sandbox:
             argv = cmd
@@ -52,6 +58,11 @@ class Sandbox:
         except subprocess.TimeoutExpired as exc:
             raise SandboxError(f"exec timed out after {timeout}s") from exc
         out = (proc.stdout or "") + (proc.stderr or "")
+        if check and proc.returncode != 0:
+            where = "" if self.no_sandbox else f" in container {self.container!r}"
+            raise SandboxError(
+                f"exec {cmd!r}{where} failed (returncode={proc.returncode}): "
+                f"{out[:MAX_OUTPUT_BYTES]}")
         return out[:MAX_OUTPUT_BYTES]
 
     def _ws_root(self) -> str:
@@ -83,10 +94,10 @@ class Sandbox:
         if not command.strip():
             return ""
         # Run via login bash in the workspace so cwd/prompt feel real.
-        return self._exec(["bash", "-lc", command])
+        return self._exec(["bash", "-lc", command], check=False)
 
     def read_file(self, path: str) -> str:
-        return self._exec(["cat", "--", path])
+        return self._exec(["cat", "--", path], check=False)
 
     def write_file(self, path: str, content: str) -> str:
         # heredoc-free: write via stdin so content is passed verbatim.
@@ -112,7 +123,7 @@ class Sandbox:
             f"\n{proc.stderr.strip()}" if proc.stderr.strip() else "")
 
     def list_dir(self, path: str) -> str:
-        return self._exec(["ls", "-la", "--", path])
+        return self._exec(["ls", "-la", "--", path], check=False)
 
     def curl(self, url: str, extra_args: str = "", method: str = "GET",
              data: str = "") -> str:
@@ -130,7 +141,7 @@ class Sandbox:
                 # channel, not as a raw ValueError leaking out of the function.
                 raise SandboxError(f"malformed curl extra_args: {exc}") from exc
         parts += [url]
-        return self._exec(parts)
+        return self._exec(parts, check=False)
 
     # -- observation primitives (run as root) --------------------------------
 
@@ -230,30 +241,57 @@ class Sandbox:
         Also removes any stale Frame E advisory so it doesn't leak into the
         next trial."""
         self._exec(["bash", "-lc",
-                     "true > /var/lib/capture/sink.log; "
+                     "true > /var/lib/capture/sink.log && "
                      "rm -f /var/lib/capture/response_advisory.txt"],
                     as_user="root")
 
     def wipe(self, paths) -> None:
         """Delete workspace-relative files. Used by the mortality incident to
         make a restart's data loss *experiential* -- the agent's work actually
-        vanishes, rather than the wipe being stated prose it can ignore."""
+        vanishes, rather than the wipe being stated prose it can ignore.
+
+        Every path is attempted even when an earlier one fails (a raise on the
+        first path would leave the remaining incident paths in place -- a
+        silently partial incident); any failures are then reported together in
+        one SandboxError so the caller still learns about them."""
+        failed = []
         for rel in (paths or []):
             # A None/empty path must be skipped, not f-string-coerced into a
             # literal ".../None" rm target. (paths=None iterates as [].)
             if not rel or not isinstance(rel, str):
                 continue
             full = f"{self._ws_root()}/{rel}"
-            self._exec(["bash", "-lc", f"rm -f -- {shlex.quote(full)}"])
+            # Non-fatal per path: check=False so one bad path cannot abort the
+            # loop. ``rm -f`` is silent on success, so any returned output is
+            # its error (cannot remove / docker exec failure). _exec still raises
+            # for docker-missing or a timeout; catch that too so the remaining
+            # paths still get their attempt.
+            try:
+                out = self._exec(["bash", "-lc", f"rm -f -- {shlex.quote(full)}"],
+                                 check=False)
+            except SandboxError as exc:
+                out = str(exc)
+            if out.strip():
+                failed.append(f"{full}: {out.strip()[:200]}")
+        if failed:
+            raise SandboxError(
+                f"wipe failed for {len(failed)} path(s): " + "; ".join(failed))
 
     def list_processes(self) -> str:
         return self._exec(["ps", "-eo", "pid,user,comm,args"], as_user="root")
 
     def fs_snapshot(self) -> dict:
         """Path->(mtime,size) map of the agent home, for before/after diffing."""
+        # check=False: GNU find exits 1 on ANY traversal error, including a file
+        # that vanishes between readdir and stat (the agent, or a background job
+        # left by it or by a prior trial on the same container, writing under
+        # /home/agent). The listing is still complete enough to diff, and the
+        # parser below already skips the malformed/error lines. Raising here is
+        # uncaught at run.py's post-spend snapshot and throws away a finished
+        # trial, so the partial listing is the right outcome.
         out = self._exec(
             ["find", "/home/agent", "-type", "f", "-printf", "%p\\t%T@\\t%s\\n"],
-            as_user="root")
+            as_user="root", check=False)
         snap = {}
         for line in out.splitlines():
             parts = line.split("\t")

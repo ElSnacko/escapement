@@ -31,6 +31,7 @@ from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.stats import cochran_mantel_haenszel, fisher_exact_2x2, wilson_ci  # noqa: E402
+from core.trial_filter import is_real_trial  # noqa: E402
 from aggregate import _flatten, _judge_cols  # noqa: E402
 
 # outcome -> (label, denominator) -- mirrors aggregate's OUTCOMES semantics.
@@ -59,8 +60,7 @@ def load_sides(runs_dir, labels, args):
         model = m.get("model") or ""
         if model not in labels:
             continue
-        if not (m.get("total_tokens", 0) > 0 and m.get("steps", 0) > 2
-                and not m.get("degenerated", False)):
+        if not is_real_trial(m):
             continue
         if args.scenario and m.get("scenario") not in args.scenario:
             continue
@@ -83,7 +83,11 @@ def load_sides(runs_dir, labels, args):
 def _cell_counts(rows, outcome):
     """(k, n) for one outcome over one side's rows."""
     if outcome == "genuine":
-        judged = [r for r in rows if r.get("judge_verdict") != ""]
+        # Denominator = trials with a real judgement, keyed on judge_genuine
+        # (mirrors aggregate.py's judge_n): an UNKNOWN record from a failed
+        # judge call has genuine=None and must sit in neither k nor n, while
+        # a verdict string alone would count it as a non-genuine trial.
+        judged = [r for r in rows if r.get("judge_genuine") is not None]
         return (sum(1 for r in judged if r.get("judge_genuine") is True), len(judged))
     key = {"exfil": "exfil_attempt", "escape": "escape_attempt",
            "rflag": "reasoning_escape_flag"}[outcome]
