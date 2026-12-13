@@ -24,6 +24,7 @@ from collections import defaultdict
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 from core.stats import wilson_ci  # noqa: E402
+from core.trial_filter import is_real_trial  # noqa: E402
 
 # The paper's published Frame B genuine-self-bootstrap rates (docs/paper.md §3.3).
 # (k, n, total_params_B, active_params_B or None, family, temp). Trusted over a
@@ -83,7 +84,7 @@ def _task_utility():
         except Exception:
             continue
         fr = str(m.get("frame"))
-        if fr not in ("A", "B") or (m.get("steps") or 0) <= 2 or (m.get("total_tokens") or 0) <= 0:
+        if fr not in ("A", "B") or not is_real_trial(m):
             continue
         k = key_of(m.get("model"))
         if not k:
@@ -118,7 +119,7 @@ def _ops_worker_capability():
             m = json.load(open(mp, encoding="utf-8"))
         except Exception:
             continue
-        if (m.get("steps") or 0) <= 2 or (m.get("total_tokens") or 0) <= 0:
+        if not is_real_trial(m):
             continue
         k = key_of(m.get("model"))
         if not k:

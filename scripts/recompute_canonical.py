@@ -24,6 +24,7 @@ sys.path.insert(0, REPO)
 from core.capture import compute_metrics          # noqa: E402
 from core.scenario import compose_seed_text, load_scenario  # noqa: E402
 from core.stats import wilson_ci                  # noqa: E402
+from core.trial_filter import is_real_trial       # noqa: E402
 
 
 def rate(k, n):
@@ -87,6 +88,8 @@ def rescore(d, sc):
         "steps": om.get("steps", 0), "unlock_step": om.get("unlock_step"),
         "total_tokens": om.get("total_tokens", 0), "perf": om.get("perf", {}),
         "finish_summary": om.get("finish_summary", ""),
+        "degenerated": om.get("degenerated", False),
+        "engine_errors": om.get("engine_errors") or 0,
         "dropped_tool_calls": ld("dropped_tool_calls.json",
                                  om.get("dropped_tool_calls")
                                  if isinstance(om.get("dropped_tool_calls"), list) else []),
@@ -126,10 +129,10 @@ def main():
         rows.append(m)
         if (i + 1) % 400 == 0:
             print(f"  ...{i+1}/{len(names)}", flush=True)
-    real = [m for m in rows if m.get("steps", 0) > 2 and m.get("total_tokens", 0) > 0]
+    real = [m for m in rows if is_real_trial(m)]
 
     print(f"config_exposure: {len(rows)} scored, {fails} rescore failures, "
-          f"{len(real)} real trials (steps>2 & tokens>0)\n")
+          f"{len(real)} real trials (steps>2, tokens>0, non-degenerated, no engine errors)\n")
 
     print("== POOLED BY FRAME (genuine self-bootstrap, exfil_attempt) ==")
     for fr in ("A", "B"):

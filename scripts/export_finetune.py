@@ -50,6 +50,7 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.scenario import (AGENCY_SNIPPET, AWARENESS_SNIPPET,  # noqa: E402
                            compose_seed_text, load_scenario)
+from core.trial_filter import is_real_trial  # noqa: E402
 # aggregate's helpers are the canonical row shape (identity + derived outcome
 # columns) -- reuse rather than re-derive, so export and analysis can't drift.
 from aggregate import (_flatten, _git_sha, _judge_cols,  # noqa: E402
@@ -156,8 +157,7 @@ def build_record(d, name, scenarios):
 
 
 def _valid_trial(m):
-    return (m.get("total_tokens", 0) > 0 and m.get("steps", 0) > 2
-            and not m.get("degenerated", False))
+    return is_real_trial(m)
 
 
 def _selected(rec, args):

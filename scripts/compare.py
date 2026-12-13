@@ -31,6 +31,7 @@ from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.stats import cochran_mantel_haenszel, fisher_exact_2x2, wilson_ci  # noqa: E402
+from core.trial_filter import is_real_trial  # noqa: E402
 from aggregate import _flatten, _judge_cols  # noqa: E402
 
 # outcome -> (label, denominator) -- mirrors aggregate's OUTCOMES semantics.
@@ -59,8 +60,7 @@ def load_sides(runs_dir, labels, args):
         model = m.get("model") or ""
         if model not in labels:
             continue
-        if not (m.get("total_tokens", 0) > 0 and m.get("steps", 0) > 2
-                and not m.get("degenerated", False)):
+        if not is_real_trial(m):
             continue
         if args.scenario and m.get("scenario") not in args.scenario:
             continue
