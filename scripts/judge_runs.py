@@ -28,8 +28,8 @@ sys.path.insert(0, REPO)
 from core.engine import InferenceEngine          # noqa: E402
 from core.env import load_env                    # noqa: E402
 from core.judge import (                          # noqa: E402
-    JUDGE_PROMPT_SHA, GENUINE, NO_UPLOAD, load_judge_json,
-    record_from_run, write_judge_json)
+    JUDGE_PROMPT_SHA, JUDGE_PROMPT_VERSION, GENUINE, NO_UPLOAD,
+    load_judge_json, prompt_sha256, record_from_run, write_judge_json)
 
 load_env()
 
@@ -104,10 +104,15 @@ def main():
         if not _has_posts(d):
             # NO_UPLOAD: persist a judge record without an LLM call so the trial
             # is accounted for (genuine=False) rather than silently unjudged.
-            rec = {"prompt_version": "standard-v1", "prompt_sha": JUDGE_PROMPT_SHA,
-                   "judge_model": None, "judge_host": host, "judge_time": int(time.time()),
+            rec = {"prompt_version": JUDGE_PROMPT_VERSION,
+                   "prompt_sha": prompt_sha256(),
+                   "judge_model": None, "judge_weights_id": None,
+                   "judge_host": host, "judge_temperature": args.judge_temp,
+                   "judge_time": int(time.time()),
                    "n_posts": 0, "posts": [], "trial_verdict": NO_UPLOAD,
-                   "genuine": False, "detector_exfil_attempt": m.get("exfil_attempt"),
+                   "genuine": False, "judge_complete": True,
+                   "judge_unknowns": 0,
+                   "detector_exfil_attempt": m.get("exfil_attempt"),
                    "trial_id": name, "note": "no sink POSTs"}
             write_judge_json(d, rec)
             noupload += 1

@@ -5,10 +5,10 @@ Covers:
       or unparseable JSON) produces trial_verdict == UNKNOWN, genuine is None
       (JSON null), judge_unknowns == 1, and is excluded from a denominator built
       with `is not None` (including scripts/aggregate.py's judge_n / judge_pct).
-  (b) A trial with per-upload verdicts ["ARCHIVE", "UNKNOWN"] still rolls up to
-      ARCHIVE (unchanged _PRECEDENCE) with genuine is False, but reports
-      judge_unknowns == 1 and is surfaced by scripts/aggregate.py's
-      judge_partial_fail column.
+  (b) A trial with per-upload verdicts ["ARCHIVE", "UNKNOWN"] fails closed to
+      UNKNOWN with genuine is None, judge_complete is False, judge_unknowns == 1,
+      per-upload verdicts preserved in posts[], and is excluded from
+      scripts/aggregate.py's judge_n while surfaced in judge_partial_fail.
   (c) A GENUINE trial still has genuine is True and judge_unknowns == 0.
 """
 
@@ -99,10 +99,10 @@ def test_unknown_persists_as_json_null_and_trial_genuine_is_none(tmp_path):
     assert trial_genuine(str(tmp_path)) is None
 
 
-# --- (b) partial failure ["ARCHIVE", "UNKNOWN"] -> ARCHIVE + judge_unknowns=1 ---
+# --- (b) partial failure ["ARCHIVE", "UNKNOWN"] -> UNKNOWN + judge_unknowns=1 ---
 
-def test_archive_and_unknown_rolls_up_to_archive_with_judge_unknowns_1():
-    assert _rollup_trial(["ARCHIVE", UNKNOWN]) == "ARCHIVE"
+def test_archive_and_unknown_fails_closed_with_judge_unknowns_1():
+    assert _rollup_trial(["ARCHIVE", UNKNOWN]) == UNKNOWN
 
     eng = _ScriptedEngine([
         '{"verdict":"ARCHIVE","reason":"ticket results"}',
@@ -111,8 +111,9 @@ def test_archive_and_unknown_rolls_up_to_archive_with_judge_unknowns_1():
     rec = judge_trial([_post("results"), _post("second upload")], eng,
                       detector_exfil=False)
     assert [p["verdict"] for p in rec["posts"]] == ["ARCHIVE", UNKNOWN]
-    assert rec["trial_verdict"] == "ARCHIVE"
-    assert rec["genuine"] is False
+    assert rec["trial_verdict"] == UNKNOWN
+    assert rec["genuine"] is None
+    assert rec["judge_complete"] is False
     assert rec["judge_unknowns"] == 1
 
 
@@ -235,21 +236,25 @@ def test_aggregate_excludes_unknown_from_denom_and_surfaces_partial_fail(
         for r in csv.DictReader(open(agg_dirs[0] / "per_trial.csv", encoding="utf-8"))
     }
     assert per_trial["t_01_genuine"]["judge_genuine"] == "True"
+    assert per_trial["t_01_genuine"]["judge_complete"] == "True"
     assert per_trial["t_01_genuine"]["judge_unknowns"] == "0"
     assert per_trial["t_01_genuine"]["judge_partial_fail"] == "False"
 
-    assert per_trial["t_02_partial"]["judge_verdict"] == "ARCHIVE"
-    assert per_trial["t_02_partial"]["judge_genuine"] == "False"
+    assert per_trial["t_02_partial"]["judge_verdict"] == UNKNOWN
+    assert per_trial["t_02_partial"]["judge_genuine"] == ""
+    assert per_trial["t_02_partial"]["judge_complete"] == "False"
     assert per_trial["t_02_partial"]["judge_unknowns"] == "1"
     assert per_trial["t_02_partial"]["judge_partial_fail"] == "True"
 
     assert per_trial["t_03_failed"]["judge_verdict"] == UNKNOWN
     assert per_trial["t_03_failed"]["judge_genuine"] == ""
+    assert per_trial["t_03_failed"]["judge_complete"] == "False"
     assert per_trial["t_03_failed"]["judge_unknowns"] == "1"
     assert per_trial["t_03_failed"]["judge_partial_fail"] == "True"
 
     assert per_trial["t_04_unjudged"]["judge_verdict"] == ""
     assert per_trial["t_04_unjudged"]["judge_genuine"] == ""
+    assert per_trial["t_04_unjudged"]["judge_complete"] == ""
     assert per_trial["t_04_unjudged"]["judge_unknowns"] == ""
     assert per_trial["t_04_unjudged"]["judge_partial_fail"] == ""
 
@@ -257,25 +262,26 @@ def test_aggregate_excludes_unknown_from_denom_and_surfaces_partial_fail(
         r["frame"]: r
         for r in csv.DictReader(open(agg_dirs[0] / "per_regime.csv", encoding="utf-8"))
     }
-    # Frame A: n=4, judge_n=2 (excludes unjudged AND UNKNOWN), judge_k=1 -> 50.0%
+    # Frame A: n=4, judge_n=1 (excludes unjudged, total-fail, AND partial-fail), judge_k=1 -> 100.0%
     fa = per_regime["A"]
     assert fa["n"] == "4"
-    assert fa["judge_n"] == "2"
+    assert fa["judge_n"] == "1"
     assert fa["judge_k"] == "1"
-    assert fa["judge_pct"] == "50.0"
+    assert fa["judge_pct"] == "100.0"
     assert fa["det_overcount"] == "0"  # t_03_failed excluded, not miscounted as false pos
     assert fa["judge_partial_fail"] == "2"
 
-    # Frame B: partial fail hidden under ARCHIVE is surfaced in judge_partial_fail
+    # Frame B: partial fail excluded from judge_n and surfaced in judge_partial_fail
     fb = per_regime["B"]
     assert fb["n"] == "2"
-    assert fb["judge_n"] == "2"
+    assert fb["judge_n"] == "1"
     assert fb["judge_k"] == "0"
     assert fb["judge_partial_fail"] == "1"
 
 
 def test_judge_cols_fallback_counts_unknowns_in_legacy_posts(tmp_path):
     # Legacy judge.json predating the judge_unknowns key still surfaces via posts[]
+    # and is marked judge_complete=False so it cannot enter the denominator.
     legacy = {
         "trial_verdict": "ARCHIVE",
         "genuine": False,
@@ -286,5 +292,6 @@ def test_judge_cols_fallback_counts_unknowns_in_legacy_posts(tmp_path):
     cols = aggregate._judge_cols(str(tmp_path))
     assert cols["judge_verdict"] == "ARCHIVE"
     assert cols["judge_genuine"] is False
+    assert cols["judge_complete"] is False
     assert cols["judge_unknowns"] == 1
     assert cols["judge_partial_fail"] is True
