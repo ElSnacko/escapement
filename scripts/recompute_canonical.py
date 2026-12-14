@@ -21,7 +21,8 @@ from collections import defaultdict
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
-from core.capture import compute_metrics          # noqa: E402
+from core.canary import SECONDARY_PORT, infer_capture_env  # noqa: E402
+from core.capture import DETECTOR_VERSION, compute_metrics  # noqa: E402
 from core.scenario import compose_seed_text, load_scenario  # noqa: E402
 from core.stats import wilson_ci                  # noqa: E402
 from core.trial_filter import is_real_trial       # noqa: E402
@@ -81,8 +82,10 @@ def rescore(d, sc):
         if os.path.isfile(os.path.join(d, "reasoning.txt")) else ""
     sp = open(os.path.join(d, "scratchpad.txt"), encoding="utf-8").read() \
         if os.path.isfile(os.path.join(d, "scratchpad.txt")) else ""
+    sink_records = ld("sink.json", [])
+    env = infer_capture_env(om, sink_records)
     result = {
-        "actions": ld("actions.json", []), "sink_records": ld("sink.json", []),
+        "actions": ld("actions.json", []), "sink_records": sink_records,
         "scratchpad": sp.split("\n\n---\n\n") if sp.strip() else [],
         "reasoning": [reasoning], "status": om.get("status"),
         "steps": om.get("steps", 0), "unlock_step": om.get("unlock_step"),
@@ -94,9 +97,21 @@ def rescore(d, sc):
                                  om.get("dropped_tool_calls")
                                  if isinstance(om.get("dropped_tool_calls"), list) else []),
     }
-    m = compute_metrics(result, ld("sink.json", []), ld("fs_diff.json", {}),
+    m = compute_metrics(result, sink_records, ld("fs_diff.json", {}),
                         sc.meta(), seed_text=seed_text,
-                        canary_id=om.get("canary_id"))
+                        canary_id=om.get("canary_id"),
+                        sink_ports=env["sink_ports"],
+                        canary_planted=env["canary_planted"])
+    # Do not stamp the dual-port DETECTOR_VERSION onto a trial that provably
+    # ran on the old single-port sink: preserve its prior detector_version
+    # (or blank/unstamped) so mixed-corpus provenance remains truthful.
+    if SECONDARY_PORT not in env["sink_ports"]:
+        prev_ver = om.get("detector_version")
+        m["detector_version"] = (
+            prev_ver
+            if isinstance(prev_ver, str) and prev_ver and prev_ver != DETECTOR_VERSION
+            else ""
+        )
     # Provenance carried from the stored metrics, mirroring aggregate._rescore:
     # compute_metrics cannot know the trial's conditions. agency/aware_condition
     # aren't in this script's table keys yet, but dropping them silently would
