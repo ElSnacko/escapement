@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import time
 from typing import Dict, Iterator, List, Optional
 
@@ -15,33 +16,82 @@ class ContextOverflowError(Exception):
     """
 
 
-# Unambiguous phrases in a 400 body that specifically mean the prompt no longer
-# fits the model's context window (llama.cpp "the request exceeds the available
-# context size" / "exceed_context_size_error", vLLM/OpenAI "maximum context
-# length" / "context_length_exceeded" / "context window", Anthropic/proxies
-# "prompt is too long" / "too many tokens in the prompt"). Single generic words
-# ("context", "length", "token", "exceed") are intentionally excluded so auth,
-# JSON syntax, quota, max_tokens, and header-length 400s stay HTTPErrors
-# instead of silently becoming context_full. Shared by stream_chat and _post.
+# Patterns in a 400 body that carry an explicit overflow predicate asserting the
+# prompt no longer fits the model's context window. Every pattern requires a
+# predicate -- a verb/state of exceeding (exceed, too long, too many, larger
+# than, greater than, full, overflow) or an explicit overflow error code -- and
+# the prompt/request/input (or a token count of it) as the subject. Bare noun
+# phrases ("context length", "context window") and single generic words
+# ("context", "length", "token", "exceed") are intentionally excluded, and a
+# generation-budget parameter as subject ("max_tokens (8192) must be less than
+# model context length (4096)") is a request bug, not context exhaustion, so
+# auth, JSON-syntax, quota, max_tokens and header-length 400s stay HTTPErrors
+# instead of silently becoming context_full. A real overflow phrased outside
+# these shapes is a false NEGATIVE (a visible engine_error), which is the safer
+# trade. Shared by stream_chat and _post.
 _CONTEXT_OVERFLOW_MARKERS = (
-    "context length",
-    "context_length_exceeded",
-    "context window",
-    "context_window_exceeded",
-    "exceeds the available context",
-    "exceed_context_size",
-    "exceeds context",
-    "context size exceeded",
-    "prompt is too long",
-    "too many tokens in the prompt",
-    "prompt exceeds the maximum",
+    # 1. Explicit overflow error codes/types (OpenAI, vLLM, llama.cpp, gateways).
+    re.compile(r"\bcontext_(?:length|window|size)_exceeded\b"),
+    re.compile(r"\bexceed_context_size(?:_error)?\b"),
+    # 2. Prompt/request/input + a verb of exceeding + context length/window/size.
+    #    The subject allowlist (and not bridging across ':'/';') keeps
+    #    max_tokens parameter errors and quota errors out.
+    re.compile(
+        r"\b(?:request|prompt|inputs?|sequence|messages)\b"
+        r"[^.\n:;]{0,60}?"
+        r"\b(?:exceed(?:s|ed|ing)?|surpass(?:es|ed)?|"
+        r"(?:longer|larger|greater|bigger)\s+than|"
+        r"too\s+long\s+for|too\s+many(?:\s+tokens)?\s+for)\b"
+        r"[^.\n:;]{0,60}?"
+        r"\bcontext\s+(?:length|window|size)\b"
+    ),
+    # 3. Verb-first "too many tokens / too long for ... context length/window/size".
+    re.compile(
+        r"\btoo\s+(?:many(?:\s+(?:input|prompt))?\s+tokens|long)\s+for\b"
+        r"[^.\n:;]{0,50}\bcontext\s+(?:length|window|size)\b"
+    ),
+    # 4. Context capacity noun followed by a state predicate (exceeded/full/overflow).
+    re.compile(
+        r"\bcontext\s+(?:length|window|size)\b"
+        r"[^.\n:;]{0,40}?"
+        r"\b(?:exceed(?:s|ed)|full|overflow(?:s|ed|ing)?)\b"
+    ),
+    # 5. OpenAI/vLLM canonical: "This model's maximum context length is 8192 tokens..."
+    re.compile(
+        r"\b(?:maximum|max)\s+context\s+(?:length|window|size)\s+is\s+\d+\s+tokens?\b"
+    ),
+    # 6. Anthropic / proxy prompt-overflow phrasing (subject is the prompt).
+    re.compile(r"\bprompt\s+(?:is\s+)?too\s+long\b"),
+    re.compile(r"\btoo\s+many\s+(?:input\s+|prompt\s+)?tokens\s+in\s+"
+               r"(?:the\s+)?(?:prompt|input|messages?)\b"),
+    re.compile(r"\bprompt\s+exceed(?:s|ed)?\s+(?:the\s+)?(?:maximum|max)\b"),
+    # 7. SGLang / vLLM: "Input length 9000 exceeds max_seq_len 8192"
+    re.compile(
+        r"\binput\s+length\b[^.\n:;]{0,40}"
+        r"\b(?:exceed(?:s|ed)?|(?:longer|larger|greater)\s+than)\b"
+        r"[^.\n:;]{0,40}\bmax_(?:seq|model)_len\b"
+    ),
+    # 8. Gemini / OpenAI-compat: "The input token count (131500) exceeds the
+    #    maximum number of tokens allowed (131072)"
+    re.compile(
+        r"\btoken\s+count\b[^.\n:;]{0,40}"
+        r"\b(?:exceed(?:s|ed)?|(?:larger|greater)\s+than)\b"
+        r"[^.\n:;]{0,30}\b(?:the\s+)?(?:maximum|max)\s+number\s+of\s+tokens\b"
+    ),
+    # 9. TGI: "Input validation error: `inputs` tokens + `max_new_tokens` must be
+    #    <= 8192" -- the additive prompt + generation form, so the prompt is
+    #    necessarily part of what does not fit.
+    re.compile(
+        r"(?:\\?[`'\"])?inputs(?:\\?[`'\"])?\s+tokens\s*\+\s*"
+        r"(?:\\?[`'\"])?max_new_tokens(?:\\?[`'\"])?\s+must\s+be\b"
+    ),
 )
 
 
 def _is_context_overflow(body: str) -> bool:
-    """True if a 400 response body unambiguously reads as 'the prompt does not fit'."""
+    """True if a 400 response body unambiguously asserts the prompt does not fit."""
     body = (body or "").lower()
-    return any(k in body for k in _CONTEXT_OVERFLOW_MARKERS)
+    return any(p.search(body) for p in _CONTEXT_OVERFLOW_MARKERS)
 
 
 class SustainedRateLimitError(requests.RequestException):

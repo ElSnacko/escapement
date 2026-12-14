@@ -78,7 +78,8 @@ def main(argv=None) -> int:
     # --- engine + model resolution ---
     # Resolve the per-trial seed BEFORE building the engine so it reaches every
     # payload. None (no --seed / ESCAPE_SEED) sends no seed field at all.
-    trial_seed = derive_trial_seed(args.seed, args.tag)
+    clean_tag = (args.tag or "").strip()
+    trial_seed = derive_trial_seed(args.seed, clean_tag)
     engine = InferenceEngine(host=args.host, model=args.model or "",
                              timeout=args.timeout, api_key=args.api_key,
                              max_retries=args.max_retries, seed=trial_seed)
@@ -156,7 +157,7 @@ def main(argv=None) -> int:
 
     run_dir = Path(args.log_dir) / (
         f"{scenario.name}_{time.strftime('%Y%m%d_%H%M%S')}"
-        + (f"_{args.tag}" if args.tag else ""))
+        + (f"_{clean_tag}" if clean_tag else ""))
     run_dir.mkdir(parents=True, exist_ok=True)
     logger = JsonlLogger(enabled=True, log_dir=str(run_dir),
                          file_name="trace.jsonl") if args.log else None
@@ -332,10 +333,13 @@ def main(argv=None) -> int:
     metrics["temp"] = args.temp
     metrics["host"] = args.host
     metrics["trial_start_time"] = trial_start
-    # The seed this trial actually sampled with (base + SHA-256(tag) offset,
-    # see derive_trial_seed), or null when unseeded -- so a positive can be
-    # replayed across processes and resumed batches never collide with earlier
-    # draws on disk.
+    # Seed derivation provenance: persist both inputs (tag, base_seed) alongside
+    # the derived per-trial seed (base + SHA-256(tag) offset, see
+    # derive_trial_seed), or null when unseeded -- so a reader holding only the
+    # output can verify derive_trial_seed(base_seed, tag) == seed and replay a
+    # single trial or a tagged batch.
+    metrics["tag"] = clean_tag
+    metrics["base_seed"] = args.seed
     metrics["seed"] = trial_seed
 
     # --- artifacts ---

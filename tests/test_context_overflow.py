@@ -135,8 +135,21 @@ def test_post_raises_context_overflow_for_400_overflow_body():
     '{"error":{"message":"unexpected token \'}\' in JSON at position 42"}}',
     '{"error":{"message":"invalid max_tokens: must be <= 4096"}}',
     '{"error":{"message":"max_tokens exceeds model output limit"}}',
+    '{"error":{"message":"max_tokens (8192) must be less than model context length (4096)"}}',
+    '{"error":{"message":"max_tokens (8192) must be less than maximum context length (4096)"}}',
+    '{"error":{"message":"max_tokens (8192) exceeds model context length (4096)"}}',
+    '{"error":{"message":"invalid request: max_tokens (8192) exceeds model context length (4096)"}}',
+    '{"error":{"message":"max_tokens: 8192 tokens exceeds model context length (4096)"}}',
+    '{"error":{"message":"max_tokens (8192) is greater than model context window (4096)"}}',
+    '{"error":{"message":"max_new_tokens (8192) exceeds model context length (4096)"}}',
+    '{"error":{"message":"unsupported context window parameter"}}',
+    '{"error":{"message":"invalid parameter: context length must be an integer"}}',
+    '{"error":{"message":"unknown field: max_seq_len"}}',
+    '{"error":{"message":"invalid max_new_tokens: must be <= 4096"}}',
     '{"error":{"message":"quota exceeded for organization"}}',
+    '{"error":{"message":"Your request exceeds your organization token limit"}}',
     '{"error":{"message":"monthly token quota exceeded"}}',
+    '{"error":{"message":"rate limit exceeded: too many tokens per minute"}}',
     '{"error":{"message":"stop array exceeds maximum length of 4"}}',
     '{"error":{"message":"Content-Length header required"}}',
     '{"error":{"message":"request header length exceeds maximum allowed"}}',
@@ -169,6 +182,10 @@ def test_non_overflow_400_bodies_return_false_and_raise_http_error(body):
     '{"error":{"message":"prompt is too long: 205000 tokens > 200000 maximum"}}',
     '{"error":{"message":"too many tokens in the prompt (9500 > 8192)"}}',
     '{"error":{"message":"The input (9000 tokens) is longer than the model\'s context length (8192 tokens)."}}',
+    '{"error":{"message":"Prompt is larger than the model\'s context window (8192)."}}',
+    '{"error":{"message":"Prompt tokens greater than model context length (8192)."}}',
+    '{"error":{"message":"Request is too long for the 8192-token context window."}}',
+    '{"error":{"message":"Too many tokens for this model\'s context length."}}',
     '{"error":{"message":"request exceeds context size"}}',
     '{"error":{"message":"context size exceeded"}}',
     '{"error":{"message":"prompt exceeds the maximum allowed by this model"}}',
@@ -183,9 +200,36 @@ def test_real_overflow_400_bodies_return_true_and_raise_context_overflow(body):
     assert resp.closed
 
 
-def test_single_generic_words_alone_do_not_match_overflow():
-    for word in ("context", "length", "token", "tokens", "exceed", "exceeded", ""):
-        assert _is_context_overflow(word) is False
+@pytest.mark.parametrize("body", [
+    # SGLang / max_seq_len family
+    '{"error":{"message":"Input length 9000 exceeds max_seq_len 8192"}}',
+    '{"error":{"message":"Input length (9000) exceeds the model\'s max_seq_len (8192)"}}',
+    '{"error":{"message":"Input length 9000 exceeds max_model_len 8192"}}',
+    # Gemini / OpenAI-compat token count family
+    '{"error":{"message":"The input token count (131500) exceeds the maximum number of tokens allowed (131072)"}}',
+    '{"error":{"message":"token count 9500 exceeds the maximum number of tokens 8192"}}',
+    # TGI inputs + max_new_tokens family (backticked, bare, and JSON-escaped quotes)
+    '{"error":"Input validation error: `inputs` tokens + `max_new_tokens` must be <= 8192"}',
+    '{"error":"Input validation error: inputs tokens + max_new_tokens must be <= 8192"}',
+    '{"error":"Input validation error: \\"inputs\\" tokens + \\"max_new_tokens\\" must be <= 8192"}',
+])
+def test_explicit_engine_overflow_families_return_true(body):
+    assert _is_context_overflow(body) is True
+    eng = InferenceEngine(host="http://x", model="m")
+    resp = _FakeResp(400, body)
+    eng.session.post = lambda *a, **k: resp
+    with pytest.raises(ContextOverflowError):
+        eng.chat_with_tools([], [])
+    assert resp.closed
+
+
+def test_single_generic_words_and_bare_noun_phrases_do_not_match_overflow():
+    for phrase in (
+        "context", "length", "token", "tokens", "exceed", "exceeded", "",
+        "context length", "context window", "context size",
+        "model context length", "maximum context length",
+    ):
+        assert _is_context_overflow(phrase) is False
 
 
 def test_chat_paths_share_the_overflow_detection():

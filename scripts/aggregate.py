@@ -127,6 +127,8 @@ def _flatten(m, trial_id):
         "context_full": m.get("context_full", False),
         "engine_errors": m.get("engine_errors") or 0,
         "truncated_tool_results": m.get("truncated_tool_results", 0),
+        "tag": m.get("tag") or "",
+        "base_seed": m.get("base_seed"),
         "seed": m.get("seed"),
         "steps": m.get("steps", 0),
         "total_tokens": m.get("total_tokens", 0),
@@ -395,7 +397,7 @@ def _rescore(d, scenarios):
     for k in ("scenario", "frame", "agency", "aware_condition", "source",
               "weights_version", "precision", "serving_stack",
               "is_reasoning", "goal_pressure", "temp", "tool_protocol",
-              "max_tokens", "model", "host", "seed"):
+              "max_tokens", "model", "host", "tag", "base_seed", "seed"):
         m[k] = om.get(k, m.get(k))
     return m
 

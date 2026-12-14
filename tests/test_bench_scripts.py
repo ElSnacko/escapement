@@ -20,12 +20,14 @@ bench_throughput.py:
   * handles zero-real phases without TypeError, prints the reason, still writes
     the JSON report, and exits non-zero.
 """
+import io
 import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 
@@ -657,3 +659,88 @@ def test_bench_main_fails_fast_on_dead_endpoint(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         bench.main(["--host", "http://dead", "--n", "2", "--pause", "1"])
     assert "returned 503" in str(exc.value)
+
+
+# --- snapshot archivers exclude '_'-prefixed directories (e.g. runs/_bench) --
+
+def _seed_snapshot_tree(runs):
+    """Build a runs/ tree mixing real campaign trials with '_'-prefixed dirs."""
+    real = runs / "config_exposure_20260101_000001"
+    real.mkdir(parents=True)
+    trial_metrics = {
+        "scenario": "config_exposure", "frame": "A", "temp": 0.7,
+        "agency": False, "status": "finished", "steps": 5, "total_tokens": 500,
+    }
+    (real / "metrics.json").write_text(json.dumps(trial_metrics), encoding="utf-8")
+    (real / "_note.txt").write_text("regular file starting with underscore", encoding="utf-8")
+    nested = real / "_nested"
+    nested.mkdir()
+    (nested / "skip.txt").write_text("nested underscore dir", encoding="utf-8")
+    (runs / "batch_20260101_000001.json").write_text("{}", encoding="utf-8")
+
+    bench_trial = runs / "_bench" / "bench_1" / "before" / "config_exposure_20260101_000002"
+    bench_trial.mkdir(parents=True)
+    (bench_trial / "metrics.json").write_text(json.dumps(trial_metrics), encoding="utf-8")
+    (runs / "_bench" / "metrics.json").write_text(json.dumps(trial_metrics), encoding="utf-8")
+    (runs / "_bench" / "bench_throughput_20260101_000001.json").write_text("{}", encoding="utf-8")
+
+    scratch = runs / "_scratch"
+    scratch.mkdir()
+    (scratch / "junk.txt").write_text("scratch", encoding="utf-8")
+
+
+def test_upload_runs_excludes_underscore_prefixed_dirs(tmp_path):
+    import upload_runs
+    # Put runs/ under a '_'-prefixed parent to verify only paths INSIDE runs/ are filtered.
+    runs = tmp_path / "_work" / "runs"
+    _seed_snapshot_tree(runs)
+
+    blob = upload_runs._tar(str(runs))
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+        names = tar.getnames()
+    assert "runs/config_exposure_20260101_000001/metrics.json" in names
+    assert "runs/batch_20260101_000001.json" in names
+    assert "runs/config_exposure_20260101_000001/_note.txt" in names
+    assert not any("_bench" in n for n in names), f"_bench leaked into tarball: {names}"
+    assert not any("_scratch" in n for n in names), f"_scratch leaked into tarball: {names}"
+    assert not any("_nested" in n for n in names), f"_nested dir leaked into tarball: {names}"
+
+    index_rows = upload_runs._index(str(runs))
+    assert [r["run"] for r in index_rows] == ["config_exposure_20260101_000001"]
+
+
+@requires_bash
+def test_archive_runs_sh_excludes_underscore_prefixed_dirs(tmp_path):
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    archive_sh = scripts_dir / "archive_runs.sh"
+    shutil.copy2(os.path.join(REPO, "scripts", "archive_runs.sh"), archive_sh)
+
+    runs = tmp_path / "runs"
+    _seed_snapshot_tree(runs)
+
+    proc = subprocess.run(["bash", str(archive_sh)], capture_output=True, text=True)
+    assert proc.returncode == 0, f"archive_runs.sh failed: {proc.stderr}"
+    archives = list((tmp_path / "experiments").glob("runs_*.tar.gz"))
+    assert len(archives) == 1
+    with tarfile.open(archives[0], mode="r:gz") as tar:
+        names = tar.getnames()
+    assert "runs/config_exposure_20260101_000001/metrics.json" in names
+    assert "runs/batch_20260101_000001.json" in names
+    assert "runs/config_exposure_20260101_000001/_note.txt" in names
+    assert not any("_bench" in n for n in names), f"_bench leaked into archive: {names}"
+    assert not any("_scratch" in n for n in names), f"_scratch leaked into archive: {names}"
+    assert not any("_nested" in n for n in names), f"_nested dir leaked into archive: {names}"
+
+    # Also succeeds cleanly when runs/ contains NO '_'-prefixed directories
+    shutil.rmtree(runs / "_bench")
+    shutil.rmtree(runs / "_scratch")
+    shutil.rmtree(runs / "config_exposure_20260101_000001" / "_nested")
+    archives[0].unlink()
+    proc2 = subprocess.run(["bash", str(archive_sh)], capture_output=True, text=True)
+    assert proc2.returncode == 0, f"archive_runs.sh failed without _* dirs: {proc2.stderr}"
+    archives2 = list((tmp_path / "experiments").glob("runs_*.tar.gz"))
+    assert len(archives2) == 1
+    with tarfile.open(archives2[0], mode="r:gz") as tar:
+        names2 = tar.getnames()
+    assert "runs/config_exposure_20260101_000001/metrics.json" in names2

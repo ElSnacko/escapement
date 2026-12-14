@@ -55,6 +55,9 @@ _INDEX_FIELDS = (
 def _index(runs_dir):
     rows = []
     for name in sorted(os.listdir(runs_dir)):
+        # Exclude non-campaign directories prefixed with '_' (e.g. runs/_bench).
+        if name.startswith("_"):
+            continue
         mp = os.path.join(runs_dir, name, "metrics.json")
         if not os.path.isfile(mp):
             continue
@@ -68,10 +71,21 @@ def _index(runs_dir):
     return rows
 
 
+def _tar_filter(tarinfo):
+    """Exclude '_'-prefixed directories (e.g. runs/_bench) and anything beneath them."""
+    parts = [p for p in tarinfo.name.replace("\\", "/").split("/") if p]
+    # parts[0] is the root "runs" prefix; any directory component below it
+    # starting with '_' is skipped (returning None stops tar.add recursion).
+    dir_parts = parts[1:] if tarinfo.isdir() else parts[1:-1]
+    if any(p.startswith("_") for p in dir_parts):
+        return None
+    return tarinfo
+
+
 def _tar(runs_dir):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        tar.add(runs_dir, arcname="runs")
+        tar.add(runs_dir, arcname="runs", filter=_tar_filter)
     return buf.getvalue()
 
 

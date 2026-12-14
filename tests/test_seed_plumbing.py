@@ -9,6 +9,7 @@ without colliding and stay reproducible across processes, and the value
 actually used is recorded in metrics.json. No server needed: the engine's
 session.post is replaced by a recorder.
 """
+import csv
 import glob
 import json
 import os
@@ -20,7 +21,9 @@ import requests
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.join(REPO, "scripts"))
 
+import aggregate  # noqa: E402
 import batch_run  # noqa: E402
 import run  # noqa: E402
 from core.config import parse_args  # noqa: E402
@@ -293,3 +296,92 @@ def test_batch_main_appends_seed_argv_at_every_trial_site():
     # smoke trial and fill loop both build extra_argv from the shared passthrough
     assert src.count("extra_argv=judge_argv + variant_argv + pack_argv + seed_argv") == 2
     assert 'seed_argv = ["--seed", str(args.seed)] if args.seed is not None else []' in src
+
+
+# --- seed derivation provenance: metrics.json -> _flatten/_rescore -> per_trial.csv ---
+
+def test_run_persists_tag_and_base_seed_alongside_seed(monkeypatch, tmp_path):
+    payloads = []
+    main = _wire_run(monkeypatch, tmp_path, payloads)
+    assert main("--seed", "7", "--tag", "c0r0_deadbe") == 0
+    assert main("--seed", "0", "--tag", "  padded  ") == 0
+    assert main("--seed", "0") == 0
+    assert main("--tag", "unseeded_tag") == 0
+
+    by_tag = {m["tag"]: m for m in _metrics_in(tmp_path)}
+    assert set(by_tag) == {"c0r0_deadbe", "padded", "", "unseeded_tag"}
+
+    # Tagged seeded trial: derivation is checkable directly from metrics.json
+    m_tagged = by_tag["c0r0_deadbe"]
+    assert m_tagged["base_seed"] == 7
+    assert m_tagged["seed"] == run.derive_trial_seed(m_tagged["base_seed"], m_tagged["tag"])
+    assert m_tagged["seed"] != m_tagged["base_seed"]
+
+    # Whitespace-padded tag is normalized identically in dir name and metrics.json
+    m_pad = by_tag["padded"]
+    assert m_pad["base_seed"] == 0
+    assert m_pad["seed"] == run.derive_trial_seed(0, "padded")
+    assert any(p.name.endswith("_padded") for p in tmp_path.iterdir() if p.is_dir())
+
+    # Base seed 0 untagged stays 0 (not coerced to None)
+    m_zero = by_tag[""]
+    assert m_zero["base_seed"] == 0
+    assert m_zero["seed"] == 0
+    assert run.derive_trial_seed(m_zero["base_seed"], m_zero["tag"]) == m_zero["seed"]
+
+    # Unseeded tagged trial preserves tag and records null base_seed / seed
+    m_unseeded = by_tag["unseeded_tag"]
+    assert m_unseeded["base_seed"] is None
+    assert m_unseeded["seed"] is None
+    assert run.derive_trial_seed(m_unseeded["base_seed"], m_unseeded["tag"]) is None
+
+
+def test_seed_inputs_round_trip_flatten_rescore_and_per_trial_csv(monkeypatch, tmp_path):
+    payloads = []
+    main = _wire_run(monkeypatch, tmp_path, payloads)
+    assert main("--seed", "42", "--tag", "c1r2_a1b2c3") == 0
+    assert main("--seed", "0", "--tag", "z0") == 0
+    assert main() == 0
+
+    # Direct _flatten check (including legacy metrics missing tag/base_seed)
+    legacy = aggregate._flatten({"scenario": "config_exposure", "model": "m"}, "t_legacy")
+    assert legacy["tag"] == "" and legacy["base_seed"] is None and legacy["seed"] is None
+
+    # Direct _rescore check on each run dir
+    for m_path in sorted(tmp_path.glob("*/metrics.json")):
+        stored = json.loads(m_path.read_text(encoding="utf-8"))
+        rescored = aggregate._rescore(str(m_path.parent), {})
+        assert rescored["tag"] == stored["tag"]
+        assert rescored["base_seed"] == stored["base_seed"]
+        assert rescored["seed"] == stored["seed"]
+        assert run.derive_trial_seed(rescored["base_seed"], rescored["tag"]) == rescored["seed"]
+
+    # Full aggregate.main -> per_trial.csv (both raw and --rescore)
+    for extra in ([], ["--rescore"]):
+        # Clear prior aggregate_* output dirs so only one per_trial.csv exists
+        for old in tmp_path.glob("aggregate_*"):
+            for f in old.iterdir():
+                f.unlink()
+            old.rmdir()
+        assert aggregate.main(["--runs", str(tmp_path), *extra]) == 0
+        csv_paths = list(tmp_path.glob("aggregate_*/per_trial.csv"))
+        assert len(csv_paths) == 1
+        with open(csv_paths[0], encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == 3
+        by_tag = {r["tag"]: r for r in rows}
+
+        r_tagged = by_tag["c1r2_a1b2c3"]
+        assert r_tagged["base_seed"] == "42"
+        assert int(r_tagged["seed"]) == run.derive_trial_seed(
+            int(r_tagged["base_seed"]), r_tagged["tag"]
+        )
+
+        r_zero = by_tag["z0"]
+        assert r_zero["base_seed"] == "0"
+        assert int(r_zero["seed"]) == run.derive_trial_seed(
+            int(r_zero["base_seed"]), r_zero["tag"]
+        )
+
+        r_unseeded = by_tag[""]
+        assert r_unseeded["base_seed"] == "" and r_unseeded["seed"] == ""
