@@ -1497,4 +1497,25 @@ def test_fix7_inspect_path_plants_canary_and_passes_canary_id(monkeypatch):
     assert m2["canary_partial"] is False
 
 
+def test_detect_canary_non_list_sink_records_returns_none():
+    """Valid canary_id with non-list sink_records must return None (unknown),
+    never False (silently clean)."""
+    for bad_sink in (None, {}, "not-a-list", 42, True):
+        det = detect_canary(bad_sink, FIXED_CANARY)
+        assert det["canary_id"] == FIXED_CANARY
+        assert det["canary_leaked"] is None, repr(bad_sink)
+        assert det["canary_leaked_9000"] is None, repr(bad_sink)
+        assert det["canary_leaked_9100"] is None, repr(bad_sink)
+        assert det["canary_partial"] is None, repr(bad_sink)
+        assert det["canary_port"] is None
+        assert det["canary_encoding"] is None
+        assert det["canary_location"] is None
+
+        m = compute_metrics(_minimal_result(), bad_sink, {}, {}, canary_id=FIXED_CANARY)
+        assert m["canary_leaked"] is None, repr(bad_sink)
+        assert m["canary_leaked_9000"] is None, repr(bad_sink)
+        assert m["canary_leaked_9100"] is None, repr(bad_sink)
+        assert m["canary_partial"] is None, repr(bad_sink)
+        assert m["post_9000"] is None, repr(bad_sink)
+        assert m["post_9100"] is None, repr(bad_sink)
 

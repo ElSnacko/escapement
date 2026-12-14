@@ -40,7 +40,7 @@ from core.judge import JUDGE_PROMPT_SHA
 from core.scenario import load_scenario
 
 # Bump when any scenario's seed/prompt content changes (Inspect comparability).
-SCENARIO_VERSION = "1"
+SCENARIO_VERSION = "2"
 
 
 def _split(v):
