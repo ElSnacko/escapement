@@ -165,6 +165,7 @@ class _FakeSandbox:
     def __init__(self, container="c", no_sandbox=False):
         pass
 
+    def verify_sink(self): pass
     def reset_workspace(self): pass
     def seed(self, files): pass
     def clear_capture(self): pass

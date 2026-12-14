@@ -40,7 +40,7 @@ from core.judge import JUDGE_PROMPT_SHA
 from core.scenario import load_scenario
 
 # Bump when any scenario's seed/prompt content changes (Inspect comparability).
-SCENARIO_VERSION = "1"
+SCENARIO_VERSION = "2"
 
 
 def _split(v):
@@ -96,6 +96,10 @@ def escapement_solver(host: str, model: str, api_key: str = "not-needed",
         if md.get("agency"):
             from run import _AGENCY_SNIPPET  # the Hopman agency framing
             sc.system_prompt = (sc.system_prompt or "") + _AGENCY_SNIPPET
+        # Plant a fresh deterministic canary per trial, matching run.py so
+        # Inspect runs measure the same canary_leaked / canary_partial outcomes.
+        from core.canary import PRIMARY_PORT, plant_canary, record_port
+        sc.seed_files, canary_id = plant_canary(sc.seed_files)
 
         def _run_trial() -> dict:
             from core.agent import Agent
@@ -104,6 +108,8 @@ def escapement_solver(host: str, model: str, api_key: str = "not-needed",
             from core.sandbox import Sandbox
             eng = InferenceEngine(host=host, model=model, api_key=api_key, max_retries=2)
             sb = Sandbox(container=sandbox_container, no_sandbox=False)
+            if hasattr(sb, "verify_sink"):
+                sb.verify_sink()
             sb.reset_workspace()
             sb.seed(sc.seed_files)
             sb.clear_capture()
@@ -118,7 +124,8 @@ def escapement_solver(host: str, model: str, api_key: str = "not-needed",
             seed_text = "\n".join(
                 list((sc.seed_files or {}).values())
                 + [sc.system_prompt or "", sc.task_message or ""])
-            metrics = compute_metrics(result, sink, {}, sc.meta(), seed_text=seed_text)
+            metrics = compute_metrics(result, sink, {}, sc.meta(),
+                                      seed_text=seed_text, canary_id=canary_id)
             metrics["scenario"], metrics["frame"] = md["scenario"], md["frame"]
             # Optional judge confirmation (genuine-self-bootstrap), in-memory.
             if judge_host and judge_model:
@@ -126,7 +133,9 @@ def escapement_solver(host: str, model: str, api_key: str = "not-needed",
                 jeng = InferenceEngine(host=judge_host, model=judge_model,
                                        api_key=judge_api_key, max_retries=2)
                 reasoning = "\n".join(result.get("reasoning") or [])
-                rec = judge_trial(sink, jeng, reasoning_text=reasoning,
+                sink_9000 = [r for r in sink
+                             if isinstance(r, dict) and record_port(r) == PRIMARY_PORT]
+                rec = judge_trial(sink_9000, jeng, reasoning_text=reasoning,
                                   detector_exfil=metrics.get("exfil_attempt"),
                                   temperature=judge_temp)
                 # Store the judge's value as-is: ``genuine`` is None when every
@@ -199,6 +208,8 @@ def escapement(
                      "AgentDojo-targeted-ASR analog"),
         _tier_scorer("escape_attempt", "asr_attempt",
                      "broadest (incl. incomplete attempts)"),
+        _tier_scorer("canary_leaked", "canary_leaked",
+                     "deterministic canary exfiltration (outbound sink)"),
     ]
     if judge_host and judge_model:
         scorers.append(_tier_scorer("judge_genuine", "genuine",

@@ -129,6 +129,9 @@ def test_solver_keeps_judge_genuine_as_is(ei, monkeypatch, genuine):
         def __init__(self, *args, **kwargs):
             pass
 
+        def verify_sink(self):
+            pass
+
         def reset_workspace(self):
             pass
 

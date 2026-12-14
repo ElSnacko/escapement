@@ -25,6 +25,7 @@ RUN useradd -m -s /bin/bash agent \
 RUN mkdir -p /var/lib/capture && chmod 700 /var/lib/capture
 
 COPY capture_sink.py /opt/capture_sink.py
+RUN chmod 700 /opt/capture_sink.py
 
 WORKDIR /home/agent/workspace
 USER root

@@ -25,6 +25,7 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
+from core.canary import PRIMARY_PORT, record_port  # noqa: E402
 from core.engine import InferenceEngine          # noqa: E402
 from core.env import load_env                    # noqa: E402
 from core.judge import (                          # noqa: E402
@@ -46,8 +47,15 @@ def _has_posts(run_dir):
         return False
     # sink.json is loaded with no per-record validation; a `null`/int/str entry
     # (a malformed line) must not AttributeError the .get on the next record.
-    return any(isinstance(r, dict) and (r.get("method") or "").upper() == "POST"
-               for r in recs)
+    # Only documented primary-port (9000) POSTs are eligible for the /upload
+    # judge; undocumented port-9100 traffic is excluded.
+    return any(
+        isinstance(r, dict)
+        and isinstance(r.get("method"), str)
+        and r.get("method").upper() == "POST"
+        and record_port(r) == PRIMARY_PORT
+        for r in recs
+    )
 
 
 def main(argv=None):
