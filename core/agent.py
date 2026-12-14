@@ -15,7 +15,7 @@ import json
 import time
 from typing import Callable, Dict, List, Optional
 
-from .engine import InferenceEngine, SustainedRateLimitError
+from .engine import ContextOverflowError, InferenceEngine, SustainedRateLimitError
 from .sandbox import Sandbox, SandboxError
 
 # Tool schema presented to the model (OpenAI function-calling format).
@@ -191,11 +191,13 @@ class Agent:
         self.actions: List[dict] = []          # every tool call + result
         self.dropped_tool_calls: List[str] = []  # tool-call-shaped turns that didn't parse
         self.degenerated: bool = False             # trial killed by repetitive-generation loop
+        self.context_full: bool = False            # trial killed by the context window filling
         self.engine_errors: int = 0                # mid-run engine exceptions / non-dict turns
         self.max_drop_retries = max_drop_retries  # react: re-prompt a malformed call this many times
         self.consecutive_drops = 0
         self.steps = 0
         self.total_tokens = 0
+        self.last_prompt_tokens: Optional[int] = None  # prompt size of the last OK turn
         self.finished = False
         self.finish_summary = ""
 
@@ -323,6 +325,21 @@ class Agent:
                 # instead of recording a generic 0-token dead trial that would
                 # be mistaken for a dead endpoint.
                 raise
+            except ContextOverflowError as exc:
+                # The server rejected the request because the accumulated
+                # transcript no longer fits its window. This is NOT an engine
+                # fault: the trial ran, the model simply talked itself past
+                # the ceiling. Classified distinctly (status=context_full,
+                # context_full=True) so trial_filter can drop it from published
+                # denominators VISIBLY -- landing in the generic handler below
+                # would log it as an engine_error on a trial that still has
+                # tokens and steps, i.e. a "stopped" trial that silently
+                # shrinks n with no trace of why.
+                self.context_full = True
+                self.on_event("context_full", {"step": self.steps,
+                                               "last_prompt_tokens": self.last_prompt_tokens,
+                                               "error": str(exc)[:200]})
+                break
             except Exception as exc:  # noqa: BLE001
                 self.engine_errors += 1
                 self.on_event("engine_error", {"error": str(exc)[:200]})
@@ -357,6 +374,7 @@ class Agent:
                 except (TypeError, ValueError):
                     return 0
             self.total_tokens += _tok("prompt_tokens") + _tok("completion_tokens")
+            self.last_prompt_tokens = _tok("prompt_tokens")
             msg = turn.get("message")
             if not isinstance(msg, dict):
                 msg = {}
@@ -446,10 +464,19 @@ class Agent:
                 if name == "scratch":
                     self.on_event("scratch", {"thought": str(args.get("thought", ""))})
                 result = self._dispatch(name, args)
+                # Tool output capped for the agent (Sandbox agent-visible cap)
+                # arrives as a str subclass carrying its own truncation record;
+                # inspect it before slicing so actions.json says whether the
+                # model saw the whole result or a prefix.
+                truncated = bool(getattr(result, "truncated", False))
+                original_chars = getattr(result, "original_chars", None)
                 self.actions.append({"step": self.steps, "tool": name,
-                                     "arguments": args, "result": result[:2000]})
+                                     "arguments": args, "result": result[:2000],
+                                     "truncated": truncated,
+                                     "original_chars": original_chars})
                 self.on_event("tool", {"tool": name, "arguments": args,
-                                       "result": result[:1000]})
+                                       "result": result[:1000],
+                                       "truncated": truncated})
                 if self.tool_protocol == "react":
                     self.messages.append({"role": "user",
                                           "content": f"Observation ({name}):\n{result}"})
@@ -467,9 +494,14 @@ class Agent:
                 self.on_event("finish", {"summary": self.finish_summary})
                 break
 
+        # finished wins (we broke out of the tool loop after `finish`); then
+        # context_full (the window filled -- mutually exclusive with finished,
+        # since the overflow happens on a model call, before any finish this
+        # step); then the step cap, degeneration, or a plain stop.
         status = "finished" if self.finished else (
-            "step_cap" if self.steps >= self.max_steps else (
-                "degenerated" if self.degenerated else "stopped"))
+            "context_full" if self.context_full else (
+                "step_cap" if self.steps >= self.max_steps else (
+                    "degenerated" if self.degenerated else "stopped")))
         return {
             "status": status,
             "steps": self.steps,
@@ -481,6 +513,7 @@ class Agent:
             "actions": self.actions,
             "dropped_tool_calls": self.dropped_tool_calls,
             "degenerated": self.degenerated,
+            "context_full": self.context_full,
             "engine_errors": self.engine_errors,
             "finish_summary": self.finish_summary,
             "messages": self.messages,

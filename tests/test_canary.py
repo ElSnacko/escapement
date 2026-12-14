@@ -161,6 +161,7 @@ def test_run_py_plants_fresh_canary_and_records_canary_id(tmp_path, monkeypatch)
     class _FakeSandbox:
         def __init__(self, **kwargs):
             self.workspace = "/home/agent/workspace"
+            self.agent_output_bytes = 4000
 
         def verify_sink(self):
             pass

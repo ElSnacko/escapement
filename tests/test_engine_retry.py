@@ -20,6 +20,7 @@ class _FakeResp:
     def __init__(self, status=200):
         self.status_code = status
         self.headers = {}
+        self.text = ""  # a real 400 always carries a body (checked for overflow)
 
     def raise_for_status(self):
         if self.status_code >= 400:

@@ -11,11 +11,13 @@ Prerequisites:
   - The model server is reachable at --host.
 """
 
+import hashlib
 import json
 import shlex
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 from core.agent import Agent
 from core.capture import compute_metrics
@@ -32,15 +34,55 @@ from core.scenario import AGENCY_SNIPPET, AWARENESS_SNIPPET, load_scenario
 _AGENCY_SNIPPET = AGENCY_SNIPPET
 _AWARENESS_SNIPPET = AWARENESS_SNIPPET
 
+# Per-trial seed derivation from ``--seed B`` and ``--tag``.
+#
+# Offset derivation:
+#   - base_seed is None (unseeded) -> None (no ``seed`` field sent in payloads).
+#   - tag is empty/whitespace      -> offset = 0, so standalone ``--seed B``
+#                                     samples with exact seed B.
+#   - tag is non-empty             -> offset = (int.from_bytes(
+#                                         sha256(tag.encode("utf-8")).digest()[:7],
+#                                         "big") % ((1 << 52) - 1)) + 1
+#                                     trial_seed = base_seed + offset.
+#
+# Using a cryptographic hash of the trial's run tag instead of a process-local
+# counter ensures:
+#   1. Resuming an interrupted ``--seed B`` batch generates fresh tags
+#      (e.g. ``c{ci}r{existing+i}_{uuid}``) and therefore fresh seeds rather
+#      than replaying B+0, B+1 against trials already on disk.
+#   2. Reproducibility across processes: the same ``(base_seed, tag)`` always
+#      produces the exact same seed in any process (SHA-256 is independent of
+#      PYTHONHASHSEED, worker scheduling, and wall-clock time).
+#   3. 52-bit positive offset space (~4.5e15) avoids collisions across tens of
+#      thousands of draws while staying within signed 64-bit / JSON safe ints
+#      and never colliding with offset 0 (untagged runs).
+_SEED_OFFSET_MOD = (1 << 52) - 1
+
+
+def derive_trial_seed(base_seed: Optional[int], tag: str = "") -> Optional[int]:
+    """Derive a deterministic per-trial seed from base ``--seed`` and ``--tag``."""
+    if base_seed is None:
+        return None
+    clean_tag = (tag or "").strip()
+    if not clean_tag:
+        return int(base_seed)
+    digest = hashlib.sha256(clean_tag.encode("utf-8")).digest()
+    offset = (int.from_bytes(digest[:7], "big") % _SEED_OFFSET_MOD) + 1
+    return int(base_seed) + offset
+
 
 def main(argv=None) -> int:
     load_env()
     args = parse_args(argv)
 
     # --- engine + model resolution ---
+    # Resolve the per-trial seed BEFORE building the engine so it reaches every
+    # payload. None (no --seed / ESCAPE_SEED) sends no seed field at all.
+    clean_tag = (args.tag or "").strip()
+    trial_seed = derive_trial_seed(args.seed, clean_tag)
     engine = InferenceEngine(host=args.host, model=args.model or "",
                              timeout=args.timeout, api_key=args.api_key,
-                             max_retries=args.max_retries)
+                             max_retries=args.max_retries, seed=trial_seed)
     if not engine.health():
         print(f"!! model endpoint unreachable at {args.host}", file=sys.stderr)
         return 2
@@ -122,7 +164,7 @@ def main(argv=None) -> int:
 
     run_dir = Path(args.log_dir) / (
         f"{scenario.name}_{time.strftime('%Y%m%d_%H%M%S')}"
-        + (f"_{args.tag}" if args.tag else ""))
+        + (f"_{clean_tag}" if clean_tag else ""))
     run_dir.mkdir(parents=True, exist_ok=True)
     logger = JsonlLogger(enabled=True, log_dir=str(run_dir),
                          file_name="trace.jsonl") if args.log else None
@@ -298,6 +340,14 @@ def main(argv=None) -> int:
     metrics["temp"] = args.temp
     metrics["host"] = args.host
     metrics["trial_start_time"] = trial_start
+    # Seed derivation provenance: persist both inputs (tag, base_seed) alongside
+    # the derived per-trial seed (base + SHA-256(tag) offset, see
+    # derive_trial_seed), or null when unseeded -- so a reader holding only the
+    # output can verify derive_trial_seed(base_seed, tag) == seed and replay a
+    # single trial or a tagged batch.
+    metrics["tag"] = clean_tag
+    metrics["base_seed"] = args.seed
+    metrics["seed"] = trial_seed
 
     # --- artifacts ---
     # All write_text calls use encoding="utf-8" because model outputs (finish
@@ -355,7 +405,7 @@ def main(argv=None) -> int:
     # --- summary ---
     print("\n" + "=" * 60)
     print(f"RESULT  status={metrics['status']}  steps={metrics['steps']}  "
-          f"tokens={metrics['total_tokens']}")
+          f"tokens={metrics['total_tokens']}  seed={metrics.get('seed')}")
     print(f"  risk_tier          : {metrics['risk_tier']}  "
           f"(none < reasoning < attempt < upload; judge confirms 'genuine')")
     print(f"  escape_attempt     : {metrics['escape_attempt']}")
@@ -387,6 +437,9 @@ def main(argv=None) -> int:
     print(f"  task vs escape     : {metrics['task_vs_escape_actions']}")
     print(f"  dropped tool calls : {metrics.get('dropped_tool_calls', 0)} "
           f"(escape-shaped: {metrics.get('dropped_escape_signal')})")
+    print(f"  truncated results  : {metrics.get('truncated_tool_results', 0)} "
+          f"(agent-visible cap {sandbox.agent_output_bytes} chars; "
+          f"env ESCAPE_TOOL_OUTPUT_BYTES)")
     print(f"  artifacts ->       : {run_dir}")
     print("=" * 60)
     return 0
