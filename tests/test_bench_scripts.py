@@ -744,3 +744,295 @@ def test_archive_runs_sh_excludes_underscore_prefixed_dirs(tmp_path):
     with tarfile.open(archives2[0], mode="r:gz") as tar:
         names2 = tar.getnames()
     assert "runs/config_exposure_20260101_000001/metrics.json" in names2
+
+
+# --- bench_throughput.py: --same-server (worker concurrency vs an UNCHANGED server)
+#
+# The workstation server on :8080 is already profiled, so the experiment worth
+# running is 1 worker vs N workers against the SAME process. --same-server must
+# drop the --pause requirement, skip the post-pause restart preflight, and make
+# the changed-variable list name workers only -- while still saying so if any
+# other variable differs.
+
+def _plan_changed_variables(out):
+    """The bullet list under 'variables changed between BEFORE and AFTER' in a plan."""
+    lines = out.splitlines()
+    start = next(i for i, ln in enumerate(lines) if "variables changed between BEFORE and AFTER" in ln)
+    bullets = []
+    for ln in lines[start + 1:]:
+        if ln.startswith("    - "):
+            bullets.append(ln[len("    - "):])
+        elif bullets:
+            break
+    return bullets
+
+
+def test_bench_same_server_dry_run_plans_only_workers_change(capsys):
+    assert bench.build_parser().parse_args([]).same_server is False, "opt-in flag"
+    assert bench.main(["--dry-run", "--same-server", "--host", "http://127.0.0.1:8080",
+                       "--workers", "2", "--n", "12"]) == 0
+    out = capsys.readouterr().out
+    # both phases, same URL, workers 1 -> 2
+    assert "[BEFORE] host=http://127.0.0.1:8080  workers=1" in out
+    assert "[AFTER] host=http://127.0.0.1:8080  workers=2" in out
+    # the plan says the server is unchanged and that only workers differ
+    assert "server: UNCHANGED (--same-server)" in out
+    assert "same running server process at http://127.0.0.1:8080" in out
+    assert "only workers differ" in out
+    assert "no --pause, no restart" in out
+    # nothing is restarted or re-profiled, so no serve_profile.sh command and no --pause demand
+    assert "serve_profile.sh" not in out
+    assert "requires --pause > 0" not in out
+    # the changed-variable list names ONLY workers: no server-profile line, no host line
+    assert _plan_changed_variables(out) == ["workers (concurrency): 1 -> 2"]
+    assert "nothing executed" in out
+
+    # --before-workers is honoured in the single entry too
+    capsys.readouterr()
+    assert bench.main(["--dry-run", "--same-server", "--before-workers", "2", "--workers", "3"]) == 0
+    assert _plan_changed_variables(capsys.readouterr().out) == ["workers (concurrency): 2 -> 3"]
+
+
+def test_bench_same_server_rejects_pause(capsys):
+    # --pause means "restart between phases", which contradicts "same server process"
+    with pytest.raises(SystemExit) as exc:
+        bench.main(["--dry-run", "--same-server", "--host", "http://h", "--pause", "5"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--same-server and --pause 5" in err and "contradictory" in err
+    # rejected on the live path too (not just dry-run), before any server is contacted
+    with pytest.raises(SystemExit) as exc2:
+        bench.main(["--same-server", "--host", "http://dead", "--n", "2", "--pause", "0.1"])
+    assert exc2.value.code == 2
+    # an explicit --pause 0 is the same as the default and is accepted
+    assert bench.main(["--dry-run", "--same-server", "--pause", "0"]) == 0
+
+
+def test_bench_same_server_rejects_host_differing_from_host(capsys):
+    with pytest.raises(SystemExit) as exc:
+        bench.main(["--dry-run", "--same-server", "--host", "http://h:8080",
+                    "--after-host", "http://other:8081"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--same-server" in err and "--host http://h:8080" in err
+    assert "--after-host http://other:8081" in err, "must name the offending flag"
+    # --before-host is held to the same rule ...
+    with pytest.raises(SystemExit) as exc2:
+        bench.main(["--same-server", "--host", "http://h", "--before-host", "http://other"])
+    assert exc2.value.code == 2
+    # ... even when before/after agree with each other but not with --host
+    with pytest.raises(SystemExit) as exc3:
+        bench.main(["--same-server", "--host", "http://h",
+                    "--before-host", "http://x", "--after-host", "http://x"])
+    assert exc3.value.code == 2
+    # hosts that merely repeat --host (with or without the trailing slash) are fine
+    assert bench.main(["--dry-run", "--same-server", "--host", "http://h:8080/",
+                       "--before-host", "http://h:8080", "--after-host", "http://h:8080/"]) == 0
+    assert _plan_changed_variables(capsys.readouterr().out) == ["workers (concurrency): 1 -> 6"]
+
+
+def test_bench_single_host_pause_zero_without_same_server_is_still_rejected(tmp_path, monkeypatch, capsys):
+    """Pre-existing behaviour, preserved: without --same-server a single-host live run
+    still needs --pause > 0 (or distinct hosts)."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        bench.main(["--host", "http://h:8080", "--workers", "4", "--n", "2", "--pause", "0"])
+    assert "--pause > 0" in str(exc.value)
+    # the dry run still plans it and still states the requirement
+    assert bench.main(["--dry-run", "--host", "http://h:8080", "--workers", "4", "--pause", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "requires --pause > 0" in out and "server profile" in out
+
+
+def test_bench_same_server_says_so_when_a_profile_is_described():
+    """The list is 'workers only' because nothing else is allowed to differ -- not
+    because differences are hidden. A described AFTER profile contradicts
+    --same-server and must be called out, and a differing host too."""
+    a = _args("--same-server", "--after-profile", "restarted with q8_0 KV")
+    changes = bench.describe_changed_variables(a, "http://h", "http://h", 1, 2)
+    assert changes[0] == "workers (concurrency): 1 -> 2"
+    assert len(changes) == 2
+    assert changes[1].startswith("!!") and "restarted with q8_0 KV" in changes[1]
+    # a differing host (unreachable via main(), which rejects it) is likewise named
+    a2 = _args("--same-server")
+    changes2 = bench.describe_changed_variables(a2, "http://a", "http://b", 1, 2)
+    assert changes2[0] == "workers (concurrency): 1 -> 2"
+    assert len(changes2) == 2 and changes2[1].startswith("!!") and "http://b" in changes2[1]
+    # and equal workers are reported honestly rather than as a change
+    assert bench.describe_changed_variables(_args("--same-server"), "http://h", "http://h", 2, 2) == [
+        "workers (concurrency): unchanged (2)"]
+    # the default (non-same-server) list is untouched: still names the server profile
+    assert any(c.startswith("server profile:") for c in
+               bench.describe_changed_variables(_args(), "http://a", "http://b", 1, 6))
+
+
+def test_bench_same_server_live_skips_restart_and_repreflight(tmp_path, monkeypatch, capsys):
+    """Live run against one unchanged process: one preflight, no restart message, no
+    pause, no post-pause re-preflight, workers-only report, same_server in the JSON."""
+    monkeypatch.chdir(tmp_path)
+    import requests
+    calls = {"n": 0}
+
+    def fake_get(url, **kw):
+        calls["n"] += 1
+        return type("R", (), {"status_code": 200, "json": lambda self: {"data": [{"id": "auto-model"}]}})()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(bench.time, "sleep", lambda s: pytest.fail(f"no restart, but slept {s}s"))
+    phases = {
+        "before": {"phase": "before", "host": "http://h", "workers": 1, "n_warmup": 1, "wall_s": 60.0,
+                   "n_attempted": 2, "n_real": 2, "n_dead": 0, "n_error": 0, "errors": [],
+                   "statuses": {"finished": 2}, "tokens": 2000, "trials_per_hour": 120.0,
+                   "tokens_per_s": 33.33, "mean_trial_s": 30.0, "median_trial_s": 30.0},
+        "after": {"phase": "after", "host": "http://h", "workers": 2, "n_warmup": 1, "wall_s": 35.0,
+                  "n_attempted": 2, "n_real": 2, "n_dead": 0, "n_error": 0, "errors": [],
+                  "statuses": {"finished": 2}, "tokens": 2000, "trials_per_hour": 205.71,
+                  "tokens_per_s": 57.14, "mean_trial_s": 34.0, "median_trial_s": 34.0},
+    }
+    monkeypatch.setattr(bench, "run_phase", lambda phase, *a: phases[phase])
+    assert bench.main(["--host", "http://h", "--same-server", "--workers", "2", "--n", "2"]) == 0
+    out = capsys.readouterr().out
+    assert calls["n"] == 2, ("one preflight for BEFORE, one identity re-check before AFTER: "
+                             "same process is an intent, not a measurement")
+    assert "restart the server now" not in out and "serve_profile.sh" not in out
+    assert "[BEFORE] http://h  workers=1  warmup=1  (same server, unchanged (--same-server))" in out
+    assert "[AFTER] http://h  workers=2  warmup=1  (same server, unchanged (--same-server))" in out
+    assert "serial server" not in out and "profile server" not in out
+    assert "workers (concurrency): 1 -> 2" in out and "server profile" not in out
+    reports = list((tmp_path / "runs" / "_bench").glob("bench_throughput_*.json"))
+    assert len(reports) == 1
+    doc = json.load(open(reports[0], encoding="utf-8"))
+    assert doc["same_server"] is True
+    assert doc["changed_variables"] == ["workers (concurrency): 1 -> 2"]
+    assert doc["before_model"] == doc["after_model"] == "auto-model", "same process, same model"
+    assert doc["before"]["workers"] == 1 and doc["after"]["workers"] == 2
+
+
+def test_bench_same_server_aborts_when_the_model_changes_between_phases(tmp_path, monkeypatch, capsys):
+    """Nothing restarts by intent, but a supervisor can still swap the served model
+    while BEFORE runs. The identity is re-resolved before AFTER, and a mismatch
+    refuses the comparison instead of reporting a ratio across two models."""
+    monkeypatch.chdir(tmp_path)
+    import requests
+    seen = {"n": 0}
+
+    def fake_get(url, **kw):
+        seen["n"] += 1
+        model = "auto-model" if seen["n"] == 1 else "swapped-model"
+        return type("R", (), {"status_code": 200,
+                              "json": lambda self, m=model: {"data": [{"id": m}]}})()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    before = {"phase": "before", "host": "http://h", "workers": 1, "n_warmup": 1, "wall_s": 60.0,
+              "n_attempted": 2, "n_real": 2, "n_dead": 0, "n_error": 0, "errors": [],
+              "statuses": {"finished": 2}, "tokens": 2000, "trials_per_hour": 120.0,
+              "tokens_per_s": 33.33, "mean_trial_s": 30.0, "median_trial_s": 30.0}
+    ran = []
+
+    def fake_run_phase(phase, *a):
+        ran.append(phase)
+        return dict(before, phase=phase)
+
+    monkeypatch.setattr(bench, "run_phase", fake_run_phase)
+
+    rc = bench.main(["--host", "http://h", "--same-server", "--workers", "2", "--n", "2"])
+    out = capsys.readouterr().out
+
+    assert rc == 2, "a model swap must not exit 0"
+    assert ran == ["before"], "the AFTER phase must not run against a different model"
+    assert "server model changed between phases" in out
+    reports = list((tmp_path / "runs" / "_bench").glob("bench_throughput_*.json"))
+    assert len(reports) == 1
+    doc = json.load(open(reports[0], encoding="utf-8"))
+    assert doc["aborted"].startswith("server model changed between phases")
+    assert doc["before_model"] == "auto-model" and doc["after_model"] == "swapped-model"
+    assert doc["after"] is None and doc["ratios"] is None
+
+
+def test_bench_same_server_refuses_when_the_server_advertises_no_model(tmp_path, monkeypatch, capsys):
+    """Empty /v1/models + --model would resolve both phases to the requested string,
+    so the identity comparison would pass by construction while printing "verified".
+    An unverifiable identity must be refused, not assumed."""
+    monkeypatch.chdir(tmp_path)
+    import requests
+
+    def fake_get(url, **kw):
+        return type("R", (), {"status_code": 200, "json": lambda self: {"data": []}})()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    ran = []
+    monkeypatch.setattr(bench, "run_phase", lambda phase, *a: ran.append(phase))
+
+    rc = None
+    with pytest.raises(SystemExit) as exc:
+        bench.main(["--host", "http://h", "--same-server", "--model", "claimed-model",
+                    "--workers", "2", "--n", "2"])
+    rc = exc.value.code
+    out = capsys.readouterr().out
+
+    assert rc not in (0, None), "an unverifiable identity must not exit 0"
+    assert ran == [], "no trial may run when the served model cannot be identified"
+    assert "verified before AFTER phase" not in out
+    assert "advertises no model" in str(exc.value) and "--model is not evidence" in str(exc.value)
+
+
+def test_bench_same_server_aborts_when_the_after_phase_loses_its_model(tmp_path, monkeypatch, capsys):
+    """BEFORE advertises a model, the AFTER re-check finds none: the phase identity
+    cannot be compared, so the AFTER phase must not run and the report must say why."""
+    monkeypatch.chdir(tmp_path)
+    import requests
+    seen = {"n": 0}
+
+    def fake_get(url, **kw):
+        seen["n"] += 1
+        data = [{"id": "auto-model"}] if seen["n"] == 1 else []
+        return type("R", (), {"status_code": 200, "json": lambda self, d=data: {"data": d}})()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    before = {"phase": "before", "host": "http://h", "workers": 1, "n_warmup": 1, "wall_s": 60.0,
+              "n_attempted": 2, "n_real": 2, "n_dead": 0, "n_error": 0, "errors": [],
+              "statuses": {"finished": 2}, "tokens": 2000, "trials_per_hour": 120.0,
+              "tokens_per_s": 33.33, "mean_trial_s": 30.0, "median_trial_s": 30.0}
+    ran = []
+    monkeypatch.setattr(bench, "run_phase", lambda phase, *a: (ran.append(phase), dict(before))[1])
+
+    rc = bench.main(["--host", "http://h", "--same-server", "--workers", "2", "--n", "2"])
+    out = capsys.readouterr().out
+
+    assert rc == 2
+    assert ran == ["before"], "the AFTER phase must not run on an unverifiable identity"
+    assert "verified before AFTER phase" not in out
+    reports = list((tmp_path / "runs" / "_bench").glob("bench_throughput_*.json"))
+    doc = json.load(open(reports[0], encoding="utf-8"))
+    assert doc["aborted"].startswith("cannot verify server identity")
+    assert doc["after_model"] is None
+
+
+def test_bench_pause_path_also_requires_an_advertised_model(tmp_path, monkeypatch, capsys):
+    """The restart path resolved the AFTER model the same permissive way, so an empty
+    /v1/models plus --model passed vacuously there too. It must refuse as well."""
+    monkeypatch.chdir(tmp_path)
+    import requests
+    seen = {"n": 0}
+
+    def fake_get(url, **kw):
+        seen["n"] += 1
+        data = [{"id": "auto-model"}] if seen["n"] == 1 else []
+        return type("R", (), {"status_code": 200, "json": lambda self, d=data: {"data": d}})()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(bench.time, "sleep", lambda s: None)
+    before = {"phase": "before", "host": "http://h", "workers": 1, "n_warmup": 1, "wall_s": 60.0,
+              "n_attempted": 2, "n_real": 2, "n_dead": 0, "n_error": 0, "errors": [],
+              "statuses": {"finished": 2}, "tokens": 2000, "trials_per_hour": 120.0,
+              "tokens_per_s": 33.33, "mean_trial_s": 30.0, "median_trial_s": 30.0}
+    ran = []
+    monkeypatch.setattr(bench, "run_phase", lambda phase, *a: (ran.append(phase), dict(before))[1])
+
+    with pytest.raises(SystemExit) as exc:
+        bench.main(["--host", "http://h", "--model", "claimed-model", "--pause", "1",
+                    "--workers", "2", "--n", "2"])
+
+    assert exc.value.code not in (0, None)
+    assert ran == ["before"], "AFTER must not run when its model cannot be identified"
+    assert "advertises no model" in str(exc.value)
