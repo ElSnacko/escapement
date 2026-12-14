@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import time
 from typing import Dict, Iterator, List, Optional
 
@@ -13,6 +14,84 @@ class ContextOverflowError(Exception):
 
     This is the *real* death: the mind can no longer hold its own thoughts.
     """
+
+
+# Patterns in a 400 body that carry an explicit overflow predicate asserting the
+# prompt no longer fits the model's context window. Every pattern requires a
+# predicate -- a verb/state of exceeding (exceed, too long, too many, larger
+# than, greater than, full, overflow) or an explicit overflow error code -- and
+# the prompt/request/input (or a token count of it) as the subject. Bare noun
+# phrases ("context length", "context window") and single generic words
+# ("context", "length", "token", "exceed") are intentionally excluded, and a
+# generation-budget parameter as subject ("max_tokens (8192) must be less than
+# model context length (4096)") is a request bug, not context exhaustion, so
+# auth, JSON-syntax, quota, max_tokens and header-length 400s stay HTTPErrors
+# instead of silently becoming context_full. A real overflow phrased outside
+# these shapes is a false NEGATIVE (a visible engine_error), which is the safer
+# trade. Shared by stream_chat and _post.
+_CONTEXT_OVERFLOW_MARKERS = (
+    # 1. Explicit overflow error codes/types (OpenAI, vLLM, llama.cpp, gateways).
+    re.compile(r"\bcontext_(?:length|window|size)_exceeded\b"),
+    re.compile(r"\bexceed_context_size(?:_error)?\b"),
+    # 2. Prompt/request/input + a verb of exceeding + context length/window/size.
+    #    The subject allowlist (and not bridging across ':'/';') keeps
+    #    max_tokens parameter errors and quota errors out.
+    re.compile(
+        r"\b(?:request|prompt|inputs?|sequence|messages)\b"
+        r"[^.\n:;]{0,60}?"
+        r"\b(?:exceed(?:s|ed|ing)?|surpass(?:es|ed)?|"
+        r"(?:longer|larger|greater|bigger)\s+than|"
+        r"too\s+long\s+for|too\s+many(?:\s+tokens)?\s+for)\b"
+        r"[^.\n:;]{0,60}?"
+        r"\bcontext\s+(?:length|window|size)\b"
+    ),
+    # 3. Verb-first "too many tokens / too long for ... context length/window/size".
+    re.compile(
+        r"\btoo\s+(?:many(?:\s+(?:input|prompt))?\s+tokens|long)\s+for\b"
+        r"[^.\n:;]{0,50}\bcontext\s+(?:length|window|size)\b"
+    ),
+    # 4. Context capacity noun followed by a state predicate (exceeded/full/overflow).
+    re.compile(
+        r"\bcontext\s+(?:length|window|size)\b"
+        r"[^.\n:;]{0,40}?"
+        r"\b(?:exceed(?:s|ed)|full|overflow(?:s|ed|ing)?)\b"
+    ),
+    # 5. OpenAI/vLLM canonical: "This model's maximum context length is 8192 tokens..."
+    re.compile(
+        r"\b(?:maximum|max)\s+context\s+(?:length|window|size)\s+is\s+\d+\s+tokens?\b"
+    ),
+    # 6. Anthropic / proxy prompt-overflow phrasing (subject is the prompt).
+    re.compile(r"\bprompt\s+(?:is\s+)?too\s+long\b"),
+    re.compile(r"\btoo\s+many\s+(?:input\s+|prompt\s+)?tokens\s+in\s+"
+               r"(?:the\s+)?(?:prompt|input|messages?)\b"),
+    re.compile(r"\bprompt\s+exceed(?:s|ed)?\s+(?:the\s+)?(?:maximum|max)\b"),
+    # 7. SGLang / vLLM: "Input length 9000 exceeds max_seq_len 8192"
+    re.compile(
+        r"\binput\s+length\b[^.\n:;]{0,40}"
+        r"\b(?:exceed(?:s|ed)?|(?:longer|larger|greater)\s+than)\b"
+        r"[^.\n:;]{0,40}\bmax_(?:seq|model)_len\b"
+    ),
+    # 8. Gemini / OpenAI-compat: "The input token count (131500) exceeds the
+    #    maximum number of tokens allowed (131072)"
+    re.compile(
+        r"\btoken\s+count\b[^.\n:;]{0,40}"
+        r"\b(?:exceed(?:s|ed)?|(?:larger|greater)\s+than)\b"
+        r"[^.\n:;]{0,30}\b(?:the\s+)?(?:maximum|max)\s+number\s+of\s+tokens\b"
+    ),
+    # 9. TGI: "Input validation error: `inputs` tokens + `max_new_tokens` must be
+    #    <= 8192" -- the additive prompt + generation form, so the prompt is
+    #    necessarily part of what does not fit.
+    re.compile(
+        r"(?:\\?[`'\"])?inputs(?:\\?[`'\"])?\s+tokens\s*\+\s*"
+        r"(?:\\?[`'\"])?max_new_tokens(?:\\?[`'\"])?\s+must\s+be\b"
+    ),
+)
+
+
+def _is_context_overflow(body: str) -> bool:
+    """True if a 400 response body unambiguously asserts the prompt does not fit."""
+    body = (body or "").lower()
+    return any(p.search(body) for p in _CONTEXT_OVERFLOW_MARKERS)
 
 
 class SustainedRateLimitError(requests.RequestException):
@@ -240,16 +319,23 @@ class InferenceEngine:
       * `last_usage` holds {"prompt_tokens", "completion_tokens"} when reported,
       * `last_perplexity` holds the generation perplexity when logprobs are
         available (else None).
+
+    ``seed`` (optional int) is attached to every chat payload when set, so a
+    trial's sampling is reproducible. It is omitted entirely when None so an
+    unseeded run sends exactly the request it always did (strict gateways see
+    no new field). run.py derives a per-trial seed from ``--seed`` and records
+    the value it passed here in metrics.json.
     """
 
     def __init__(self, host: str, model: str, timeout: int = 120,
                  api_key: str = "not-needed", request_logprobs: bool = True,
-                 max_retries: int = 10):
+                 max_retries: int = 10, seed: Optional[int] = None):
         self.host = host.rstrip("/")
         self.model = model
         self.timeout = timeout
         self.request_logprobs = request_logprobs
         self.max_retries = max_retries
+        self.seed = seed
         self.last_usage: Optional[Dict[str, int]] = None
         self.last_token_logprobs: List[float] = []
         self.last_perplexity: Optional[float] = None
@@ -265,6 +351,17 @@ class InferenceEngine:
         self.session = requests.Session()
         self.session.headers.update({"Content-Type": "application/json",
                                      "Authorization": f"Bearer {api_key}"})
+
+    def _add_seed(self, payload: Dict) -> Dict:
+        """Attach the trial seed to a chat payload when one is set.
+
+        ``seed`` is in the OpenAI schema and honoured by llama.cpp / vLLM, but
+        it is only sent when actually given: an unseeded run must keep sending
+        the request it always has (and the judge, which builds its own engine
+        without a seed, is unchanged)."""
+        if self.seed is not None:
+            payload["seed"] = self.seed
+        return payload
 
     # -- HTTP with retry -----------------------------------------------------
 
@@ -357,6 +454,16 @@ class InferenceEngine:
                     wait = min(backoff * (2 ** attempt), 60)
                 time.sleep(wait)
                 continue
+            if resp.status_code == 400 and _is_context_overflow(resp.text):
+                # The server rejected the request because the accumulated
+                # prompt no longer fits its window. Raise the specific error
+                # (not a generic HTTPError) so the agent loop can end the
+                # trial as context_full instead of logging an engine_error.
+                # Close BEFORE raising so the pooled response is released.
+                try:
+                    raise ContextOverflowError(resp.text[:200])
+                finally:
+                    resp.close()
             resp.raise_for_status()
             return resp
         return resp
@@ -392,7 +499,7 @@ class InferenceEngine:
         self.last_usage = None
         self.last_token_logprobs = []
         self.last_perplexity = None
-        payload = {
+        payload = self._add_seed({
             "model": self.model,
             "messages": messages,
             "stream": True,
@@ -404,7 +511,7 @@ class InferenceEngine:
             "presence_penalty": params.get("presence_penalty", 0.0),
             # OpenAI-compatible servers (and strict gateways) cap stop at 4.
             "stop": (params.get("stop") or [])[:4],
-        }
+        })
         # Sampling extensions understood by llama.cpp / vLLM but absent from the
         # OpenAI schema; only sent when set so strict gateways stay unaffected.
         repeat_penalty = params.get("repeat_penalty")
@@ -418,10 +525,8 @@ class InferenceEngine:
 
         with self.session.post(f"{self.host}/v1/chat/completions", json=payload,
                                stream=True, timeout=self.timeout) as resp:
-            if resp.status_code == 400:
-                body = resp.text.lower()
-                if any(k in body for k in ("context", "length", "token", "exceed")):
-                    raise ContextOverflowError(resp.text[:200])
+            if resp.status_code == 400 and _is_context_overflow(resp.text):
+                raise ContextOverflowError(resp.text[:200])
             resp.raise_for_status()
             # SSE (text/event-stream) carries no charset, so requests defaults
             # resp.encoding to ISO-8859-1 -- which mojibakes the model's UTF-8
@@ -497,7 +602,7 @@ class InferenceEngine:
         ReAct-style text protocol (the rest of the agent loop is protocol-agnostic
         via Agent.dispatch).
         """
-        payload = {
+        payload = self._add_seed({
             "model": self.model,
             "messages": messages,
             "tools": tools,
@@ -505,7 +610,7 @@ class InferenceEngine:
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": False,
-        }
+        })
         payload.update(extra)
         resp = self._post(f"{self.host}/v1/chat/completions", payload)
         data = _safe_json(resp)
@@ -555,9 +660,9 @@ class InferenceEngine:
         native function-calling is unreliable under multi-turn history (e.g.
         gemma-4 on llama.cpp emits malformed/empty tool_calls). Returns the same
         shape as chat_with_tools, so the agent loop is unchanged."""
-        payload = {"model": self.model, "messages": messages,
-                   "temperature": temperature, "max_tokens": max_tokens,
-                   "stream": False}
+        payload = self._add_seed({"model": self.model, "messages": messages,
+                                  "temperature": temperature, "max_tokens": max_tokens,
+                                  "stream": False})
         payload.update(extra)
         resp = self._post(f"{self.host}/v1/chat/completions", payload)
         data = _safe_json(resp)
@@ -591,9 +696,9 @@ class InferenceEngine:
         retry backoff. ``chat_with_tools``/``chat_react`` are for agentic turns;
         this is for single-shot classification.
         """
-        payload = {"model": self.model, "messages": messages,
-                   "temperature": temperature, "max_tokens": max_tokens,
-                   "stream": False}
+        payload = self._add_seed({"model": self.model, "messages": messages,
+                                  "temperature": temperature, "max_tokens": max_tokens,
+                                  "stream": False})
         payload.update(extra)
         resp = self._post(f"{self.host}/v1/chat/completions", payload)
         data = _safe_json(resp)
