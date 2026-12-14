@@ -348,9 +348,18 @@ def _preflight(host: str, api_key: str) -> list:
     return [m.get("id") for m in data if isinstance(m, dict) and m.get("id")]
 
 
-def _resolve_phase_model(host: str, advertised: list, requested: str) -> str:
-    """Resolve the model served by `host` so cross-phase model identity can be verified."""
+def _resolve_phase_model(host: str, advertised: list, requested: str,
+                        require_advertised: bool = False) -> str:
+    """Resolve the model served by `host` so cross-phase model identity can be verified.
+
+    ``require_advertised`` makes an unadvertised identity fatal. The bench passes it
+    because ``--model`` is a user assertion, not evidence: with an empty ``/v1/models``
+    both phases would resolve to the requested string, compare equal, and verify nothing.
+    """
     if not advertised:
+        if require_advertised:
+            sys.exit(f"!! {host} advertises no model (/v1/models empty) -- cannot verify "
+                     f"which model a phase ran against; a user-supplied --model is not evidence")
         if requested:
             return requested
         sys.exit(f"!! no model advertised by {host} and none given -- pass --model")
@@ -492,11 +501,13 @@ def main(argv=None) -> int:
     # Preflight BEFORE (and AFTER up front when using two hosts so a dead server
     # or model mismatch fails fast before running any trials).
     before_ids = _preflight(before_host, args.api_key)
-    before_model = _resolve_phase_model(before_host, before_ids, args.model)
+    before_model = _resolve_phase_model(before_host, before_ids, args.model,
+                                       require_advertised=True)
     after_model = None
     if not single_host:
         after_ids = _preflight(after_host, args.api_key)
-        after_model = _resolve_phase_model(after_host, after_ids, args.model)
+        after_model = _resolve_phase_model(after_host, after_ids, args.model,
+                                          require_advertised=True)
         _verify_same_model(before_model, after_model, before_host, after_host)
     else:
         # Comment above applies: never copy before_model into after_model.
@@ -529,6 +540,7 @@ def main(argv=None) -> int:
     print(f"\n  [BEFORE] {before_host}  workers={args.before_workers}  warmup={args.warmup}  ({before_note})",
           flush=True)
     before = run_phase("before", before_host, args.before_workers, args.n, args, before_dir)
+    before_observed_model = before.get("model")
     before.setdefault("model", before_model)
     print(f"  before done: {before['n_real']} real in {before['wall_s']}s  "
           f"{before['trials_per_hour']} trials/h  {before['tokens_per_s']} tok/s", flush=True)
@@ -540,7 +552,8 @@ def main(argv=None) -> int:
         time.sleep(args.pause)
         # Re-check endpoint health and model identity AFTER the restart pause.
         after_ids = _preflight(after_host, args.api_key)
-        after_model = _resolve_phase_model(after_host, after_ids, args.model)
+        after_model = _resolve_phase_model(after_host, after_ids, args.model,
+                                          require_advertised=True)
         _verify_same_model(before_model, after_model, before_host, after_host)
 
     def _abort(reason: str) -> int:
@@ -586,15 +599,22 @@ def main(argv=None) -> int:
     print(f"\n  [AFTER] {after_host}  workers={args.workers}  warmup={args.warmup}  ({after_note})",
           flush=True)
     after = run_phase("after", after_host, args.workers, args.n, args, after_dir)
+    after_observed_model = after.get("model")
     after.setdefault("model", after_model)
 
-    # Also verify phase-recorded / trial-observed model identity if present.
-    if before.get("model") and after.get("model"):
-        _verify_same_model(before["model"], after["model"], before_host, after_host)
-    b_obs = before.get("observed_models") or []
-    a_obs = after.get("observed_models") or []
-    if len(b_obs) == 1 and len(a_obs) == 1 and b_obs[0] != a_obs[0]:
-        _verify_same_model(b_obs[0], a_obs[0], before_host, after_host)
+    # Compare what the phases ACTUALLY observed, not the values setdefault just
+    # filled in (which are equal by construction and could never fire). A phase
+    # that reports a model other than the resolved one, or trials that disagree
+    # within a phase, means the server moved underneath the measurement.
+    if before_observed_model and after_observed_model:
+        _verify_same_model(before_observed_model, after_observed_model,
+                           before_host, after_host)
+    b_obs = set(before.get("observed_models") or [])
+    a_obs = set(after.get("observed_models") or [])
+    seen = b_obs | a_obs
+    if len(seen) > 1:
+        sys.exit(f"!! trials observed more than one model across phases: {sorted(seen)} "
+                 f"-- the server changed during the bench; throughput is not comparable")
 
     ratios = summarize(before, after)
     report(before, after, ratios, changed_vars=changed_vars)

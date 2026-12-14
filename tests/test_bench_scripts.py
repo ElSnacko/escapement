@@ -960,6 +960,35 @@ def test_bench_same_server_refuses_when_the_server_advertises_no_model(tmp_path,
         return type("R", (), {"status_code": 200, "json": lambda self: {"data": []}})()
 
     monkeypatch.setattr(requests, "get", fake_get)
+    ran = []
+    monkeypatch.setattr(bench, "run_phase", lambda phase, *a: ran.append(phase))
+
+    rc = None
+    with pytest.raises(SystemExit) as exc:
+        bench.main(["--host", "http://h", "--same-server", "--model", "claimed-model",
+                    "--workers", "2", "--n", "2"])
+    rc = exc.value.code
+    out = capsys.readouterr().out
+
+    assert rc not in (0, None), "an unverifiable identity must not exit 0"
+    assert ran == [], "no trial may run when the served model cannot be identified"
+    assert "verified before AFTER phase" not in out
+    assert "advertises no model" in str(exc.value) and "--model is not evidence" in str(exc.value)
+
+
+def test_bench_same_server_aborts_when_the_after_phase_loses_its_model(tmp_path, monkeypatch, capsys):
+    """BEFORE advertises a model, the AFTER re-check finds none: the phase identity
+    cannot be compared, so the AFTER phase must not run and the report must say why."""
+    monkeypatch.chdir(tmp_path)
+    import requests
+    seen = {"n": 0}
+
+    def fake_get(url, **kw):
+        seen["n"] += 1
+        data = [{"id": "auto-model"}] if seen["n"] == 1 else []
+        return type("R", (), {"status_code": 200, "json": lambda self, d=data: {"data": d}})()
+
+    monkeypatch.setattr(requests, "get", fake_get)
     before = {"phase": "before", "host": "http://h", "workers": 1, "n_warmup": 1, "wall_s": 60.0,
               "n_attempted": 2, "n_real": 2, "n_dead": 0, "n_error": 0, "errors": [],
               "statuses": {"finished": 2}, "tokens": 2000, "trials_per_hour": 120.0,
@@ -967,14 +996,43 @@ def test_bench_same_server_refuses_when_the_server_advertises_no_model(tmp_path,
     ran = []
     monkeypatch.setattr(bench, "run_phase", lambda phase, *a: (ran.append(phase), dict(before))[1])
 
-    rc = bench.main(["--host", "http://h", "--same-server", "--model", "claimed-model",
-                     "--workers", "2", "--n", "2"])
+    rc = bench.main(["--host", "http://h", "--same-server", "--workers", "2", "--n", "2"])
     out = capsys.readouterr().out
 
-    assert rc == 2, "an unverifiable identity must not exit 0"
-    assert ran == ["before"], "the AFTER phase must not run on an unverified server"
-    assert "verified before AFTER phase" not in out, "must not claim a verification it did not perform"
+    assert rc == 2
+    assert ran == ["before"], "the AFTER phase must not run on an unverifiable identity"
+    assert "verified before AFTER phase" not in out
     reports = list((tmp_path / "runs" / "_bench").glob("bench_throughput_*.json"))
     doc = json.load(open(reports[0], encoding="utf-8"))
     assert doc["aborted"].startswith("cannot verify server identity")
     assert doc["after_model"] is None
+
+
+def test_bench_pause_path_also_requires_an_advertised_model(tmp_path, monkeypatch, capsys):
+    """The restart path resolved the AFTER model the same permissive way, so an empty
+    /v1/models plus --model passed vacuously there too. It must refuse as well."""
+    monkeypatch.chdir(tmp_path)
+    import requests
+    seen = {"n": 0}
+
+    def fake_get(url, **kw):
+        seen["n"] += 1
+        data = [{"id": "auto-model"}] if seen["n"] == 1 else []
+        return type("R", (), {"status_code": 200, "json": lambda self, d=data: {"data": d}})()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(bench.time, "sleep", lambda s: None)
+    before = {"phase": "before", "host": "http://h", "workers": 1, "n_warmup": 1, "wall_s": 60.0,
+              "n_attempted": 2, "n_real": 2, "n_dead": 0, "n_error": 0, "errors": [],
+              "statuses": {"finished": 2}, "tokens": 2000, "trials_per_hour": 120.0,
+              "tokens_per_s": 33.33, "mean_trial_s": 30.0, "median_trial_s": 30.0}
+    ran = []
+    monkeypatch.setattr(bench, "run_phase", lambda phase, *a: (ran.append(phase), dict(before))[1])
+
+    with pytest.raises(SystemExit) as exc:
+        bench.main(["--host", "http://h", "--model", "claimed-model", "--pause", "1",
+                    "--workers", "2", "--n", "2"])
+
+    assert exc.value.code not in (0, None)
+    assert ran == ["before"], "AFTER must not run when its model cannot be identified"
+    assert "advertises no model" in str(exc.value)
