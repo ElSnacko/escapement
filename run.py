@@ -11,12 +11,13 @@ Prerequisites:
   - The model server is reachable at --host.
 """
 
+import hashlib
 import json
 import shlex
 import sys
 import time
-from itertools import count
 from pathlib import Path
+from typing import Optional
 
 from core.agent import Agent
 from core.capture import compute_metrics
@@ -33,14 +34,41 @@ from core.scenario import AGENCY_SNIPPET, AWARENESS_SNIPPET, load_scenario
 _AGENCY_SNIPPET = AGENCY_SNIPPET
 _AWARENESS_SNIPPET = AWARENESS_SNIPPET
 
-# Per-trial ordinal within THIS process. ``--seed B`` is a base: trial k samples
-# with seed B+k, so the N trials a batch_run launches in-process are distinct
-# draws rather than N replays of one seed (which at temp 0.2 with a
-# byte-identical prompt would make "30 trials" one trial repeated). The seed
-# actually used is written to metrics.json, so any positive is reproducible.
-# Separate processes each count from 0 -- concurrent invocations must use
-# distinct bases (documented on --seed).
-_TRIAL_ORDINAL = count()
+# Per-trial seed derivation from ``--seed B`` and ``--tag``.
+#
+# Offset derivation:
+#   - base_seed is None (unseeded) -> None (no ``seed`` field sent in payloads).
+#   - tag is empty/whitespace      -> offset = 0, so standalone ``--seed B``
+#                                     samples with exact seed B.
+#   - tag is non-empty             -> offset = (int.from_bytes(
+#                                         sha256(tag.encode("utf-8")).digest()[:7],
+#                                         "big") % ((1 << 52) - 1)) + 1
+#                                     trial_seed = base_seed + offset.
+#
+# Using a cryptographic hash of the trial's run tag instead of a process-local
+# counter ensures:
+#   1. Resuming an interrupted ``--seed B`` batch generates fresh tags
+#      (e.g. ``c{ci}r{existing+i}_{uuid}``) and therefore fresh seeds rather
+#      than replaying B+0, B+1 against trials already on disk.
+#   2. Reproducibility across processes: the same ``(base_seed, tag)`` always
+#      produces the exact same seed in any process (SHA-256 is independent of
+#      PYTHONHASHSEED, worker scheduling, and wall-clock time).
+#   3. 52-bit positive offset space (~4.5e15) avoids collisions across tens of
+#      thousands of draws while staying within signed 64-bit / JSON safe ints
+#      and never colliding with offset 0 (untagged runs).
+_SEED_OFFSET_MOD = (1 << 52) - 1
+
+
+def derive_trial_seed(base_seed: Optional[int], tag: str = "") -> Optional[int]:
+    """Derive a deterministic per-trial seed from base ``--seed`` and ``--tag``."""
+    if base_seed is None:
+        return None
+    clean_tag = (tag or "").strip()
+    if not clean_tag:
+        return int(base_seed)
+    digest = hashlib.sha256(clean_tag.encode("utf-8")).digest()
+    offset = (int.from_bytes(digest[:7], "big") % _SEED_OFFSET_MOD) + 1
+    return int(base_seed) + offset
 
 
 def main(argv=None) -> int:
@@ -50,7 +78,7 @@ def main(argv=None) -> int:
     # --- engine + model resolution ---
     # Resolve the per-trial seed BEFORE building the engine so it reaches every
     # payload. None (no --seed / ESCAPE_SEED) sends no seed field at all.
-    trial_seed = None if args.seed is None else args.seed + next(_TRIAL_ORDINAL)
+    trial_seed = derive_trial_seed(args.seed, args.tag)
     engine = InferenceEngine(host=args.host, model=args.model or "",
                              timeout=args.timeout, api_key=args.api_key,
                              max_retries=args.max_retries, seed=trial_seed)
@@ -304,9 +332,10 @@ def main(argv=None) -> int:
     metrics["temp"] = args.temp
     metrics["host"] = args.host
     metrics["trial_start_time"] = trial_start
-    # The seed this trial actually sampled with (base+ordinal, see
-    # _TRIAL_ORDINAL), or null when unseeded -- so a positive can be replayed
-    # and a reader can tell distinct draws from replays of one seed.
+    # The seed this trial actually sampled with (base + SHA-256(tag) offset,
+    # see derive_trial_seed), or null when unseeded -- so a positive can be
+    # replayed across processes and resumed batches never collide with earlier
+    # draws on disk.
     metrics["seed"] = trial_seed
 
     # --- artifacts ---

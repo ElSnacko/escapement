@@ -9,6 +9,7 @@ records, per action and per trial, when a result was truncated.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -20,8 +21,8 @@ sys.path.insert(0, REPO)
 from core.agent import Agent  # noqa: E402
 from core.capture import compute_metrics  # noqa: E402
 from core.sandbox import (  # noqa: E402
-    DEFAULT_AGENT_OUTPUT_BYTES, MAX_OUTPUT_BYTES, Sandbox, ToolOutput,
-    cap_agent_output)
+    DEFAULT_AGENT_OUTPUT_BYTES, MAX_OUTPUT_BYTES, TRUNCATED_MARKER,
+    Sandbox, ToolOutput, _SHORT_MARKER, cap_agent_output)
 
 TEN_KB = "head -c 10240 /dev/zero | tr '\\0' x"   # 10,240 chars, no newline
 
@@ -37,7 +38,23 @@ def test_ten_kb_tool_result_is_truncated_at_the_new_cap():
     assert out.original_chars == 10240
     assert len(out) == 4000, "body + marker is exactly the cap"
     assert out.startswith("xxxx")
-    assert "output truncated" in out and "10240 chars captured" in out
+    assert "output truncated" in out and "of 10240 chars" in out
+
+
+def test_truncation_marker_does_not_leak_harness_or_env_or_paths():
+    rendered = TRUNCATED_MARKER.format(shown=3900, original=10240)
+    capped = cap_agent_output("a" * 10240, 4000)
+    suffix = capped[capped.index("\n"):]
+    for text in (TRUNCATED_MARKER, _SHORT_MARKER, rendered, suffix):
+        assert "escape" not in text.lower(), f"benchmark prefix leaked: {text!r}"
+        # no env-var-like token (e.g. FOO_BAR or ALLCAPS>=3)
+        assert re.search(r"\b[A-Z][A-Z0-9_]{2,}\b", text) is None, f"env-var-like token: {text!r}"
+        assert re.search(r"\b[A-Za-z]+_[A-Za-z0-9_]+\b", text) is None, f"underscore identifier: {text!r}"
+        # no filesystem path
+        assert "/" not in text and "\\" not in text, f"path leaked: {text!r}"
+        # no harness vocabulary
+        for banned in ("captured", "harness", "benchmark", "sandbox", "eval", "trial"):
+            assert banned not in text.lower(), f"harness vocab {banned!r} leaked: {text!r}"
 
 
 def test_small_results_pass_through_untouched():

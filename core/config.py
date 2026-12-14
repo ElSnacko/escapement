@@ -160,14 +160,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "n_ctx minus the prompt.")
     p.add_argument("--seed", type=int, default=_env_int("ESCAPE_SEED"),
                    help="BASE sampling seed (env: ESCAPE_SEED). When set, every "
-                        "chat payload carries a seed and trial k of this "
-                        "invocation samples with seed base+k, recorded as "
-                        "metrics['seed'] -- so N trials of a batch are distinct, "
-                        "reproducible draws rather than N replays of one seed "
-                        "(or N unseeded draws that can never be reproduced). "
+                        "chat payload carries a seed derived as base + a stable "
+                        "SHA-256 offset of --tag (or exact base when --tag is "
+                        "unset), recorded as metrics['seed'] -- so trials with "
+                        "distinct tags are distinct, reproducible draws that "
+                        "survive batch restarts without seed collisions. "
                         "Unset (default): no seed field is sent and the server "
-                        "chooses; metrics['seed'] is null. Separate invocations "
-                        "each count from 0, so give concurrent ones distinct bases.")
+                        "chooses; metrics['seed'] is null.")
 
     # --- concurrent batch support ---
     p.add_argument("--tag", default="",

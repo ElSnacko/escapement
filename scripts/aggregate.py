@@ -446,6 +446,9 @@ def main(argv=None):
     scenarios = {}
     rows = []
     for name in sorted(os.listdir(args.runs)):
+        # Exclude non-campaign directories prefixed with '_' (e.g. runs/_bench).
+        if name.startswith("_"):
+            continue
         d = os.path.join(args.runs, name)
         mp = os.path.join(d, "metrics.json")
         if not os.path.isfile(mp):

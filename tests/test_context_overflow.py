@@ -25,7 +25,7 @@ import batch_run  # noqa: E402
 import recompute_canonical as rc  # noqa: E402
 from core.agent import Agent  # noqa: E402
 from core.capture import compute_metrics  # noqa: E402
-from core.engine import ContextOverflowError, InferenceEngine  # noqa: E402
+from core.engine import ContextOverflowError, InferenceEngine, _is_context_overflow  # noqa: E402
 from core.scenario import load_scenario  # noqa: E402
 from core.trial_filter import is_real_trial  # noqa: E402
 
@@ -130,8 +130,20 @@ def test_post_raises_context_overflow_for_400_overflow_body():
 @pytest.mark.parametrize("body", [
     '{"error":{"message":"Invalid JSON body"}}',
     '{"error":{"message":"unknown parameter: foo"}}',
+    '{"error":{"message":"invalid bearer token"}}',
+    '{"error":{"message":"expired authentication token"}}',
+    '{"error":{"message":"unexpected token \'}\' in JSON at position 42"}}',
+    '{"error":{"message":"invalid max_tokens: must be <= 4096"}}',
+    '{"error":{"message":"max_tokens exceeds model output limit"}}',
+    '{"error":{"message":"quota exceeded for organization"}}',
+    '{"error":{"message":"monthly token quota exceeded"}}',
+    '{"error":{"message":"stop array exceeds maximum length of 4"}}',
+    '{"error":{"message":"Content-Length header required"}}',
+    '{"error":{"message":"request header length exceeds maximum allowed"}}',
+    '{"error":{"message":"invalid validation context for messages field"}}',
 ])
-def test_post_keeps_other_400s_as_http_errors(body):
+def test_non_overflow_400_bodies_return_false_and_raise_http_error(body):
+    assert _is_context_overflow(body) is False
     eng = InferenceEngine(host="http://x", model="m")
     resp = _FakeResp(400, body)
     calls = {"n": 0}
@@ -144,6 +156,36 @@ def test_post_keeps_other_400s_as_http_errors(body):
         eng.chat_with_tools([], [])
     # not retried: a 4xx is a request bug, not a transient failure
     assert calls["n"] == 1
+
+
+@pytest.mark.parametrize("body", [
+    '{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error"}}',
+    '{"error":{"code":400,"message":"request (9012 tokens) exceeds the available context size (8192 tokens)"}}',
+    '{"error":{"type":"exceed_context_size_error","message":"n_prompt_tokens=9000"}}',
+    '{"error":{"message":"This model\'s maximum context length is 8192 tokens. However, you requested 9000 tokens."}}',
+    '{"error":{"code":"context_length_exceeded","message":"Please reduce the length of the messages."}}',
+    '{"error":{"message":"Your input exceeds the context window of this model."}}',
+    '{"error":{"code":"context_window_exceeded","message":"input too big"}}',
+    '{"error":{"message":"prompt is too long: 205000 tokens > 200000 maximum"}}',
+    '{"error":{"message":"too many tokens in the prompt (9500 > 8192)"}}',
+    '{"error":{"message":"The input (9000 tokens) is longer than the model\'s context length (8192 tokens)."}}',
+    '{"error":{"message":"request exceeds context size"}}',
+    '{"error":{"message":"context size exceeded"}}',
+    '{"error":{"message":"prompt exceeds the maximum allowed by this model"}}',
+])
+def test_real_overflow_400_bodies_return_true_and_raise_context_overflow(body):
+    assert _is_context_overflow(body) is True
+    eng = InferenceEngine(host="http://x", model="m")
+    resp = _FakeResp(400, body)
+    eng.session.post = lambda *a, **k: resp
+    with pytest.raises(ContextOverflowError):
+        eng.chat_with_tools([], [])
+    assert resp.closed
+
+
+def test_single_generic_words_alone_do_not_match_overflow():
+    for word in ("context", "length", "token", "tokens", "exceed", "exceeded", ""):
+        assert _is_context_overflow(word) is False
 
 
 def test_chat_paths_share_the_overflow_detection():

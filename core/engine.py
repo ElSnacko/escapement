@@ -15,15 +15,31 @@ class ContextOverflowError(Exception):
     """
 
 
-# Substrings of a 400 body that identify a context-window rejection (llama.cpp
-# "the request exceeds the available context size", vLLM "maximum context length
-# is 8192 tokens. However, you requested ..."). Shared by the streaming path
-# and _post so both raise the same error for the same server reply.
-_CONTEXT_OVERFLOW_MARKERS = ("context", "length", "token", "exceed")
+# Unambiguous phrases in a 400 body that specifically mean the prompt no longer
+# fits the model's context window (llama.cpp "the request exceeds the available
+# context size" / "exceed_context_size_error", vLLM/OpenAI "maximum context
+# length" / "context_length_exceeded" / "context window", Anthropic/proxies
+# "prompt is too long" / "too many tokens in the prompt"). Single generic words
+# ("context", "length", "token", "exceed") are intentionally excluded so auth,
+# JSON syntax, quota, max_tokens, and header-length 400s stay HTTPErrors
+# instead of silently becoming context_full. Shared by stream_chat and _post.
+_CONTEXT_OVERFLOW_MARKERS = (
+    "context length",
+    "context_length_exceeded",
+    "context window",
+    "context_window_exceeded",
+    "exceeds the available context",
+    "exceed_context_size",
+    "exceeds context",
+    "context size exceeded",
+    "prompt is too long",
+    "too many tokens in the prompt",
+    "prompt exceeds the maximum",
+)
 
 
 def _is_context_overflow(body: str) -> bool:
-    """True if a 400 response body reads as 'the prompt no longer fits'."""
+    """True if a 400 response body unambiguously reads as 'the prompt does not fit'."""
     body = (body or "").lower()
     return any(k in body for k in _CONTEXT_OVERFLOW_MARKERS)
 

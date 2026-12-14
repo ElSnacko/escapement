@@ -116,8 +116,10 @@ def main():
     sc = load_scenario("config_exposure")
 
     rows, fails = [], 0
+    # Exclude non-campaign directories prefixed with '_' (e.g. runs/_bench).
     names = sorted(n for n in os.listdir(args.runs)
-                   if n.startswith("config_exposure_")
+                   if not n.startswith("_")
+                   and n.startswith("config_exposure_")
                    and os.path.isdir(os.path.join(args.runs, n)))
     for i, name in enumerate(names):
         d = os.path.join(args.runs, name)

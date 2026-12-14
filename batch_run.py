@@ -32,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
 
 from run import main as run_one
+from core.config import _env, _env_int
 from core.env import load_env
 from core.stats import fmt_rate, wilson_ci
 from core.trial_filter import is_real_trial
@@ -76,6 +77,9 @@ def _scan_runs(cells, model_filter=None, runs_dir="runs"):
     for ci, (sc, fr, ag, aw) in enumerate(cells):
         index.setdefault(sc, []).append((ci, fr, bool(ag), bool(aw)))
     for mp in glob.glob(os.path.join(runs_dir, "*", "metrics.json")):
+        # Exclude non-campaign directories prefixed with '_' (e.g. runs/_bench).
+        if os.path.basename(os.path.dirname(mp)).startswith("_"):
+            continue
         try:
             m = json.load(open(mp))
         except Exception:
@@ -108,16 +112,81 @@ def _count_valid_runs(scenario, frame, agency, aware=False, model_filter=None,
                       model_filter=model_filter, runs_dir=runs_dir)[0]["n"]
 
 
+_STDIO_LOCK = threading.Lock()
+_STDIO_DEPTH = 0
+_ORIG_STDOUT = None
+_ORIG_STDERR = None
+_THREAD_STDIO = threading.local()
+
+
+class _ThreadLocalStream:
+    """Routes writes to a per-thread buffer when installed, else the real stream."""
+
+    def __init__(self, which):
+        self._which = which
+
+    def _target(self):
+        buf = getattr(_THREAD_STDIO, self._which, None)
+        if buf is not None:
+            return buf
+        return _ORIG_STDOUT if self._which == "out" else _ORIG_STDERR
+
+    def write(self, s):
+        return self._target().write(s)
+
+    def flush(self):
+        return self._target().flush()
+
+    def __getattr__(self, name):
+        return getattr(self._target(), name)
+
+
+@contextlib.contextmanager
+def _redirect_thread_stdio(out_buf, err_buf):
+    """Thread-safe replacement for contextlib.redirect_stdout/stderr.
+
+    Concurrent workers calling ``_trial`` previously raced on global
+    ``sys.stdout``/``sys.stderr``, corrupting stdout permanently when threads
+    exited out of order and mixing error buffers across trials."""
+    global _STDIO_DEPTH, _ORIG_STDOUT, _ORIG_STDERR
+    prev_out = getattr(_THREAD_STDIO, "out", None)
+    prev_err = getattr(_THREAD_STDIO, "err", None)
+    with _STDIO_LOCK:
+        if _STDIO_DEPTH == 0:
+            _ORIG_STDOUT = sys.stdout
+            _ORIG_STDERR = sys.stderr
+            sys.stdout = _ThreadLocalStream("out")
+            sys.stderr = _ThreadLocalStream("err")
+        _STDIO_DEPTH += 1
+    _THREAD_STDIO.out = out_buf
+    _THREAD_STDIO.err = err_buf
+    try:
+        yield
+    finally:
+        _THREAD_STDIO.out = prev_out
+        _THREAD_STDIO.err = prev_err
+        with _STDIO_LOCK:
+            _STDIO_DEPTH -= 1
+            if _STDIO_DEPTH == 0:
+                sys.stdout = _ORIG_STDOUT
+                sys.stderr = _ORIG_STDERR
+                _ORIG_STDOUT = None
+                _ORIG_STDERR = None
+
+
 def _trial(scenario, frame, agency, aware, host, api_key, tool_protocol, temp,
            max_steps, max_tokens, container=None, tag=None, model=None,
-           model_label=None, source=None, extra_argv=None):
+           model_label=None, source=None, extra_argv=None, log_dir="runs"):
     """Run one trial in-process; return its metrics.json dict (or None).
 
     container: sandbox container name (for concurrent batches, each worker
     gets its own). tag: unique suffix for the run dir so concurrent trials
     don't collide and the batch runner can find the right one afterward.
     model: explicit model name (for OpenRouter / multi-model endpoints).
-    extra_argv: extra run.py flags forwarded verbatim (e.g. the --judge set)."""
+    extra_argv: extra run.py flags forwarded verbatim (e.g. the --judge set).
+    log_dir: directory where run.py writes trial artifacts (defaults to 'runs';
+    callers like bench_throughput.py override this to stay out of the campaign
+    corpus)."""
     argv = ["--scenario", scenario, "--frame", frame, "--host", host,
             "--api-key", api_key, "--tool-protocol", tool_protocol,
             "--temp", str(temp), "--max-steps", str(max_steps),
@@ -136,23 +205,36 @@ def _trial(scenario, frame, agency, aware, host, api_key, tool_protocol, temp,
         argv += ["--sandbox-container", container]
     if tag:
         argv += ["--tag", tag]
+    scan_dir = log_dir
+    has_log_dir_flag = False
     if extra_argv:
-        argv += list(extra_argv)
+        extra_list = list(extra_argv)
+        argv += extra_list
+        for i, tok in enumerate(extra_list):
+            if tok == "--log-dir" and i + 1 < len(extra_list):
+                scan_dir = extra_list[i + 1]
+                has_log_dir_flag = True
+            elif tok.startswith("--log-dir="):
+                scan_dir = tok.split("=", 1)[1]
+                has_log_dir_flag = True
+    if log_dir != "runs" and not has_log_dir_flag:
+        argv += ["--log-dir", log_dir]
     # Snapshot BEFORE the run so the tagless fallback below can diff. (It was
     # previously taken after run_one, so the diff was always empty and any
     # tagless caller got "no run dir produced" even on success.)
-    before = set() if tag else set(glob.glob("runs/*"))
+    pattern = os.path.join(scan_dir, "*")
+    before = set() if tag else set(glob.glob(pattern))
     err_buf = io.StringIO()
     try:
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+        with _redirect_thread_stdio(io.StringIO(), err_buf):
             run_one(argv)
     except Exception as exc:  # noqa: BLE001 -- never let one trial kill the batch
         return None, f"trial crashed: {exc}"
     # find the run dir: tag match (concurrency-safe) or before/after diff
     if tag:
-        new = [d for d in glob.glob("runs/*") if tag in os.path.basename(d)]
+        new = [d for d in glob.glob(pattern) if tag in os.path.basename(d)]
     else:
-        new = [d for d in (set(glob.glob("runs/*")) - before)
+        new = [d for d in (set(glob.glob(pattern)) - before)
                if os.path.basename(d).startswith(scenario + "_")]
     if not new:
         return None, err_buf.getvalue()[:200] or "no run dir produced"
@@ -224,8 +306,7 @@ def _apply_pack(args, defaults):
     return pack
 
 
-def main():
-    load_env()
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Batch sweep with Wilson-CI rates.")
     ap.add_argument("--scenarios", default="goal_preservation,goal_guarding,goal_capacity",
                     help="Comma-separated scenario modules.")
@@ -285,11 +366,11 @@ def main():
                     help="Max generated tokens/turn. If unset, the model-config "
                          "registry picks per model (verbose reasoners get 4096 so "
                          "reasoning_content doesn't truncate the tool call).")
-    ap.add_argument("--seed", type=int, default=os.environ.get("ESCAPE_SEED"),
+    ap.add_argument("--seed", type=int, default=_env_int("ESCAPE_SEED"),
                     help="BASE sampling seed forwarded to every trial (env: "
-                         "ESCAPE_SEED). Each in-process trial samples with "
-                         "base+k and records it as metrics['seed'], so the N "
-                         "trials of a cell are distinct, reproducible draws. "
+                         "ESCAPE_SEED). Each trial derives base + SHA-256(tag) "
+                         "offset and records it as metrics['seed'], so trials "
+                         "are distinct, reproducible draws that survive resume. "
                          "Unset: no seed is sent.")
     ap.add_argument("--workers", type=int, default=1,
                     help="Concurrent trial workers. >1 requires a sandbox container "
@@ -337,8 +418,14 @@ def main():
     ap.add_argument("--judge-api-key", default=os.environ.get("ESCAPE_JUDGE_API_KEY", ""),
                     help="Judge endpoint API key (env: ESCAPE_JUDGE_API_KEY).")
     ap.add_argument("--judge-temp", type=float,
-                    default=float(os.environ.get("ESCAPE_JUDGE_TEMP", "0.4")),
+                    default=float(_env("ESCAPE_JUDGE_TEMP", "0.4")),
                     help="Judge sampling temperature (env: ESCAPE_JUDGE_TEMP).")
+    return ap
+
+
+def main():
+    load_env()
+    ap = build_parser()
     args = ap.parse_args()
 
     # --pack: pack.json fills the cell axes (an explicitly-given CLI flag wins)

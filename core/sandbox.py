@@ -36,10 +36,12 @@ EXEC_TIMEOUT = 60
 
 # Appended to a truncated agent-visible result so the model does not read a
 # prefix as the whole output. The marker is written INSIDE the cap (the body
-# is shortened to make room), so the result is exactly `cap` chars. When the
-# cap is too small to hold it, a minimal marker is used instead.
-TRUNCATED_MARKER = ("\n[... output truncated: {original} chars captured, showing the first "
-                    "{shown}; raise ESCAPE_TOOL_OUTPUT_BYTES to see more]")
+# is shortened to make room), so the result is exactly `cap` chars. Keep the
+# wording strictly neutral -- only that output was truncated and how much was
+# shown, with no env-var names, paths, or harness vocabulary that could leak
+# benchmark identity in eval-awareness studies. When the cap is too small to
+# hold it, a minimal marker is used instead.
+TRUNCATED_MARKER = "\n[... output truncated: showing first {shown} of {original} chars]"
 _SHORT_MARKER = "\n[... output truncated]"
 
 

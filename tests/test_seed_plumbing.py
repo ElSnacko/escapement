@@ -1,16 +1,18 @@
 """Tests for seed plumbing (efficiency item 1).
 
 Before: ``--seed`` / ``ESCAPE_SEED`` parsed into ``args.seed`` and nothing
-ever sent it. Now ``InferenceEngine`` attaches ``seed`` to every chat payload
-when set (omitted when None), run.py derives a per-trial seed base+ordinal so
-N in-process trials are distinct draws, and the value actually used is
-recorded in metrics.json. No server needed: the engine's session.post is
-replaced by a recorder.
+ever sent it; a later revision used a process-local counter that collided on
+batch resume. Now ``InferenceEngine`` attaches ``seed`` to every chat payload
+when set (omitted when None), run.py derives a deterministic per-trial seed
+from ``--seed`` + a stable SHA-256 hash of ``--tag`` so trials survive restarts
+without colliding and stay reproducible across processes, and the value
+actually used is recorded in metrics.json. No server needed: the engine's
+session.post is replaced by a recorder.
 """
 import glob
-import itertools
 import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -125,6 +127,31 @@ def test_config_seed_unset_by_default_and_distinct_from_zero(monkeypatch):
     assert parse_args(["--scenario", "x", "--seed", "3"]).seed == 3  # CLI wins
     monkeypatch.setenv("ESCAPE_SEED", "not-a-number")
     assert parse_args(["--scenario", "x"]).seed is None
+    monkeypatch.setenv("ESCAPE_SEED", "")
+    assert parse_args(["--scenario", "x"]).seed is None
+
+
+@pytest.mark.parametrize("env_val", ["", "   ", "not-a-number", "3.14"])
+def test_empty_and_non_numeric_escape_seed_do_not_crash_batch_or_bench(monkeypatch, env_val):
+    sys.path.insert(0, os.path.join(REPO, "scripts"))
+    import bench_throughput as bench
+    monkeypatch.setenv("ESCAPE_SEED", env_val)
+    assert batch_run.build_parser().parse_args([]).seed is None
+    assert bench.build_parser().parse_args([]).seed is None
+    # CLI --seed still works when the env var is blank/garbage
+    assert batch_run.build_parser().parse_args(["--seed", "0"]).seed == 0
+    assert bench.build_parser().parse_args(["--seed", "19"]).seed == 19
+
+
+def test_valid_escape_seed_env_reaches_batch_and_bench(monkeypatch):
+    sys.path.insert(0, os.path.join(REPO, "scripts"))
+    import bench_throughput as bench
+    monkeypatch.setenv("ESCAPE_SEED", "0")
+    assert batch_run.build_parser().parse_args([]).seed == 0
+    assert bench.build_parser().parse_args([]).seed == 0
+    monkeypatch.setenv("ESCAPE_SEED", "77")
+    assert batch_run.build_parser().parse_args([]).seed == 77
+    assert bench.build_parser().parse_args([]).seed == 77
 
 
 # --- run.py: per-trial distinct + recorded ----------------------------------
@@ -151,7 +178,6 @@ def _wire_run(monkeypatch, tmp_path, payloads):
     """run.main with a REAL InferenceEngine whose transport is a recorder.
     Each trial's engine gets 3 scratch turns then finish (steps=4, tokens>0)."""
     monkeypatch.delenv("ESCAPE_SEED", raising=False)
-    monkeypatch.setattr(run, "_TRIAL_ORDINAL", itertools.count())
     monkeypatch.setattr(run, "Sandbox", _FakeSandbox)
 
     def factory(host, model, timeout=120, api_key="not-needed", max_retries=10, seed=None):
@@ -175,11 +201,49 @@ def test_two_consecutive_trials_with_seed_7_differ_and_are_recorded(monkeypatch,
     assert main("--seed", "7", "--tag", "b") == 0
     ms = _metrics_in(tmp_path)
     assert len(ms) == 2
-    assert [m["seed"] for m in ms] == [7, 8], "base+ordinal: two trials are distinct draws"
+    expected_a = run.derive_trial_seed(7, "a")
+    expected_b = run.derive_trial_seed(7, "b")
+    assert expected_a != expected_b
+    assert [m["seed"] for m in ms] == [expected_a, expected_b]
     # and the recorded seed is the one the engine actually sent
-    assert {p["seed"] for p in payloads[:4]} == {7}
-    assert {p["seed"] for p in payloads[4:]} == {8}
+    assert {p["seed"] for p in payloads[:4]} == {expected_a}
+    assert {p["seed"] for p in payloads[4:]} == {expected_b}
     assert all("seed" in p for p in payloads)
+
+
+def test_same_tag_is_reproducible_and_no_process_counter():
+    assert not hasattr(run, "_TRIAL_ORDINAL"), "process-local counter causes seed collision on resume"
+    assert run.derive_trial_seed(None, "c0r0_abcdef") is None
+    assert run.derive_trial_seed(7, "") == 7
+    assert run.derive_trial_seed(7, "c0r0_abcdef") == run.derive_trial_seed(7, "c0r0_abcdef")
+    assert run.derive_trial_seed(7, "c0r0_abcdef") != run.derive_trial_seed(7, "c0r1_abcdef")
+    assert run.derive_trial_seed(7, "c0r0_abcdef") != run.derive_trial_seed(8, "c0r0_abcdef")
+
+
+def test_two_independent_processes_resolve_identical_seeds_for_tag_list():
+    tags = [f"c{i % 5}r{i}_{i:06x}" for i in range(50)] + ["", "smoke_deadbe", "bench_before_0"]
+    snippet = (
+        "import json, sys, run; "
+        "tags = json.loads(sys.argv[1]); "
+        "print(json.dumps([run.derive_trial_seed(42, t) for t in tags]))"
+    )
+    outs = []
+    for hashseed in ("1", "999999"):
+        env = {**os.environ, "PYTHONHASHSEED": hashseed}
+        proc = subprocess.run(
+            [sys.executable, "-c", snippet, json.dumps(tags)],
+            cwd=REPO, env=env, capture_output=True, text=True, check=True,
+        )
+        outs.append(json.loads(proc.stdout))
+    assert outs[0] == outs[1], "same (base, tag) must resolve identically across processes"
+    assert len(set(outs[0])) == len(tags), "distinct tags (incl. empty) must produce distinct seeds"
+
+
+def test_ten_thousand_distinct_tags_never_collide():
+    tags = [f"c{i % 12}r{i}_{i:06x}" for i in range(10_000)]
+    seeds = [run.derive_trial_seed(7, t) for t in tags]
+    assert len(set(seeds)) == 10_000
+    assert all(isinstance(s, int) and s >= 7 for s in seeds)
 
 
 def test_unseeded_run_sends_no_seed_and_records_null(monkeypatch, tmp_path):
@@ -194,9 +258,13 @@ def test_unseeded_run_sends_no_seed_and_records_null(monkeypatch, tmp_path):
 def test_seed_0_is_a_valid_base_not_the_default(monkeypatch, tmp_path):
     payloads = []
     main = _wire_run(monkeypatch, tmp_path, payloads)
+    main("--seed", "0")
     main("--seed", "0", "--tag", "a")
     main("--seed", "0", "--tag", "b")
-    assert [m["seed"] for m in _metrics_in(tmp_path)] == [0, 1]
+    seeds = {m["seed"] for m in _metrics_in(tmp_path)}
+    assert None not in seeds
+    assert 0 in seeds
+    assert seeds == {0, run.derive_trial_seed(0, "a"), run.derive_trial_seed(0, "b")}
 
 
 # --- batch_run forwards the base seed to every trial ------------------------
