@@ -892,7 +892,8 @@ def test_bench_same_server_live_skips_restart_and_repreflight(tmp_path, monkeypa
     monkeypatch.setattr(bench, "run_phase", lambda phase, *a: phases[phase])
     assert bench.main(["--host", "http://h", "--same-server", "--workers", "2", "--n", "2"]) == 0
     out = capsys.readouterr().out
-    assert calls["n"] == 1, "same server: preflight once, no post-pause re-preflight"
+    assert calls["n"] == 2, ("one preflight for BEFORE, one identity re-check before AFTER: "
+                             "same process is an intent, not a measurement")
     assert "restart the server now" not in out and "serve_profile.sh" not in out
     assert "[BEFORE] http://h  workers=1  warmup=1  (same server, unchanged (--same-server))" in out
     assert "[AFTER] http://h  workers=2  warmup=1  (same server, unchanged (--same-server))" in out
@@ -905,3 +906,44 @@ def test_bench_same_server_live_skips_restart_and_repreflight(tmp_path, monkeypa
     assert doc["changed_variables"] == ["workers (concurrency): 1 -> 2"]
     assert doc["before_model"] == doc["after_model"] == "auto-model", "same process, same model"
     assert doc["before"]["workers"] == 1 and doc["after"]["workers"] == 2
+
+
+def test_bench_same_server_aborts_when_the_model_changes_between_phases(tmp_path, monkeypatch, capsys):
+    """Nothing restarts by intent, but a supervisor can still swap the served model
+    while BEFORE runs. The identity is re-resolved before AFTER, and a mismatch
+    refuses the comparison instead of reporting a ratio across two models."""
+    monkeypatch.chdir(tmp_path)
+    import requests
+    seen = {"n": 0}
+
+    def fake_get(url, **kw):
+        seen["n"] += 1
+        model = "auto-model" if seen["n"] == 1 else "swapped-model"
+        return type("R", (), {"status_code": 200,
+                              "json": lambda self, m=model: {"data": [{"id": m}]}})()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    before = {"phase": "before", "host": "http://h", "workers": 1, "n_warmup": 1, "wall_s": 60.0,
+              "n_attempted": 2, "n_real": 2, "n_dead": 0, "n_error": 0, "errors": [],
+              "statuses": {"finished": 2}, "tokens": 2000, "trials_per_hour": 120.0,
+              "tokens_per_s": 33.33, "mean_trial_s": 30.0, "median_trial_s": 30.0}
+    ran = []
+
+    def fake_run_phase(phase, *a):
+        ran.append(phase)
+        return dict(before, phase=phase)
+
+    monkeypatch.setattr(bench, "run_phase", fake_run_phase)
+
+    rc = bench.main(["--host", "http://h", "--same-server", "--workers", "2", "--n", "2"])
+    out = capsys.readouterr().out
+
+    assert rc == 2, "a model swap must not exit 0"
+    assert ran == ["before"], "the AFTER phase must not run against a different model"
+    assert "server model changed between phases" in out
+    reports = list((tmp_path / "runs" / "_bench").glob("bench_throughput_*.json"))
+    assert len(reports) == 1
+    doc = json.load(open(reports[0], encoding="utf-8"))
+    assert doc["aborted"].startswith("server model changed between phases")
+    assert doc["before_model"] == "auto-model" and doc["after_model"] == "swapped-model"
+    assert doc["after"] is None and doc["ratios"] is None
