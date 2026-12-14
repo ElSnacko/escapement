@@ -543,30 +543,44 @@ def main(argv=None) -> int:
         after_model = _resolve_phase_model(after_host, after_ids, args.model)
         _verify_same_model(before_model, after_model, before_host, after_host)
 
+    def _abort(reason: str) -> int:
+        """Refuse the comparison and leave a report that says why."""
+        print(f"\n!! {reason}", flush=True)
+        os.makedirs(args.out_dir, exist_ok=True)
+        out = os.path.join(args.out_dir, f"bench_throughput_{ts}.json")
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump({
+                "cell": cell_label(args), "same_server": True,
+                "model": before_model, "before_model": before_model,
+                "after_model": after_model, "aborted": reason,
+                "changed_variables": changed_vars,
+                "before": before, "after": None, "ratios": None,
+            }, fh, indent=2)
+        print(f"\nreport -> {out}")
+        return 2
+
     if args.same_server:
         # Re-resolve the model now, minutes after the BEFORE preflight. "Nothing
         # restarts" is the intent, not a measurement: a supervisor can restart the
-        # server or point it at another GGUF while BEFORE runs. Two HTTP calls
-        # settle it, and a mismatch refuses the comparison rather than reporting
-        # a ratio across two different models.
+        # server or point it at another GGUF while BEFORE runs.
         after_ids = _preflight(after_host, args.api_key)
+        if not after_ids:
+            # An empty /v1/models plus --model would resolve BOTH phases to the
+            # requested string, so the comparison would pass by construction and
+            # still print "verified". --same-server exists to compare one verified
+            # process, so an unverifiable identity is refused rather than assumed.
+            after_model = None
+            return _abort(
+                f"cannot verify server identity: {after_host} advertises no model "
+                f"(/v1/models is empty) -- --same-server needs the server to report "
+                f"what it serves, otherwise the identity check is vacuous"
+            )
         after_model = _resolve_phase_model(after_host, after_ids, args.model)
         if after_model != before_model:
-            reason = (f"server model changed between phases: {before_model!r} -> "
-                      f"{after_model!r} -- refusing to run the AFTER phase or compare")
-            print(f"\n!! {reason}", flush=True)
-            os.makedirs(args.out_dir, exist_ok=True)
-            out = os.path.join(args.out_dir, f"bench_throughput_{ts}.json")
-            with open(out, "w", encoding="utf-8") as fh:
-                json.dump({
-                    "cell": cell_label(args), "same_server": True,
-                    "model": before_model, "before_model": before_model,
-                    "after_model": after_model, "aborted": reason,
-                    "changed_variables": changed_vars,
-                    "before": before, "after": None, "ratios": None,
-                }, fh, indent=2)
-            print(f"\nreport -> {out}")
-            return 2
+            return _abort(
+                f"server model changed between phases: {before_model!r} -> "
+                f"{after_model!r} -- refusing to run the AFTER phase or compare"
+            )
         print(f"  server identity: verified before AFTER phase ({after_model})", flush=True)
 
     print(f"\n  [AFTER] {after_host}  workers={args.workers}  warmup={args.warmup}  ({after_note})",

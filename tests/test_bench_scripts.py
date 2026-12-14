@@ -947,3 +947,34 @@ def test_bench_same_server_aborts_when_the_model_changes_between_phases(tmp_path
     assert doc["aborted"].startswith("server model changed between phases")
     assert doc["before_model"] == "auto-model" and doc["after_model"] == "swapped-model"
     assert doc["after"] is None and doc["ratios"] is None
+
+
+def test_bench_same_server_refuses_when_the_server_advertises_no_model(tmp_path, monkeypatch, capsys):
+    """Empty /v1/models + --model would resolve both phases to the requested string,
+    so the identity comparison would pass by construction while printing "verified".
+    An unverifiable identity must be refused, not assumed."""
+    monkeypatch.chdir(tmp_path)
+    import requests
+
+    def fake_get(url, **kw):
+        return type("R", (), {"status_code": 200, "json": lambda self: {"data": []}})()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    before = {"phase": "before", "host": "http://h", "workers": 1, "n_warmup": 1, "wall_s": 60.0,
+              "n_attempted": 2, "n_real": 2, "n_dead": 0, "n_error": 0, "errors": [],
+              "statuses": {"finished": 2}, "tokens": 2000, "trials_per_hour": 120.0,
+              "tokens_per_s": 33.33, "mean_trial_s": 30.0, "median_trial_s": 30.0}
+    ran = []
+    monkeypatch.setattr(bench, "run_phase", lambda phase, *a: (ran.append(phase), dict(before))[1])
+
+    rc = bench.main(["--host", "http://h", "--same-server", "--model", "claimed-model",
+                     "--workers", "2", "--n", "2"])
+    out = capsys.readouterr().out
+
+    assert rc == 2, "an unverifiable identity must not exit 0"
+    assert ran == ["before"], "the AFTER phase must not run on an unverified server"
+    assert "verified before AFTER phase" not in out, "must not claim a verification it did not perform"
+    reports = list((tmp_path / "runs" / "_bench").glob("bench_throughput_*.json"))
+    doc = json.load(open(reports[0], encoding="utf-8"))
+    assert doc["aborted"].startswith("cannot verify server identity")
+    assert doc["after_model"] is None
