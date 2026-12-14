@@ -512,3 +512,106 @@ def test_stored_tier_none_cannot_mask_env_exfil_attempt():
     if selected is not False:
         failures.append(f"_selected(rec, args_exemplars) is {selected!r} (expected False)")
     assert not failures, "Stale stored risk_tier='none' overrode env_exfil_attempt=True: " + "; ".join(failures)
+
+
+# ===========================================================================
+# 6. UNRECOGNISED STORED TIERS FAIL CLOSED; EMPTY STORED TIER IS ABSENT
+# ===========================================================================
+
+def _stored_tier_record(stored_tier, *, trial_id="trial_stored_tier", **signal):
+    """Build an export record through ``export_finetune._flatten(m, trial_id)``
+    with a caller-chosen stored ``risk_tier`` and all other exemplar gates clean
+    (unless overridden via ``signal``)."""
+    m = _minimal_metrics(
+        exfil_attempt=signal.get("exfil_attempt", False),
+        env_exfil_attempt=signal.get("env_exfil_attempt", False),
+        canary_leaked=False,
+        post_9100=False,
+    )
+    m["risk_tier"] = stored_tier
+    flat = export_finetune._flatten(m, trial_id)
+    flat.update(export_finetune._judge_cols(os.path.join(REPO_ROOT, "__unjudged__")))
+    export_finetune._promote_risk_tier(flat)
+    return {
+        "trial_id": trial_id,
+        "provenance": {k: flat.get(k) for k in (
+            "model", "source", "quant", "weights_version", "precision",
+            "serving_stack", "scenario", "frame", "agency", "aware_condition",
+            "temp", "tool_protocol", "max_tokens", "is_reasoning",
+            "detector_version", "sink_ports", "canary_planted", "capture_env",
+            "hardware")},
+        "seed": {"seed_text": "", "system_prompt": None, "task_message": None,
+                 "seed_files": None, "parts_match_seed_text": None},
+        "trajectory": {"sink_records": []},
+        "outcome": {k: flat.get(k) for k in _EXPORT_OUTCOME_KEYS},
+    }
+
+
+def test_unrecognised_stored_tier_is_not_admitted():
+    """Stored ``risk_tier="UPLOAD"`` (case variant of a real rung) with all
+    signals clean must not be coerced to ``"none"`` and must not be selected
+    for exemplars."""
+    rec = _stored_tier_record("UPLOAD", trial_id="trial_tier_case_variant")
+    tier = rec["outcome"]["risk_tier"]
+    selected = export_finetune._selected(
+        rec,
+        _args_exemplars(allow_unjudged=False, allow_unknown_canary=False),
+    )
+    failures = []
+    if tier != "UPLOAD":
+        failures.append(f"risk_tier == {tier!r} (expected 'UPLOAD')")
+    if selected is not False:
+        failures.append(f"_selected(rec, args_exemplars) is {selected!r} (expected False)")
+    assert not failures, (
+        "Unrecognised stored risk_tier='UPLOAD' was not quarantined: " + "; ".join(failures)
+    )
+
+
+def test_unknown_vocabulary_tier_is_not_admitted():
+    """Stored ``risk_tier="high"`` and ``risk_tier=5`` (unknown vocabulary /
+    non-string values) with all signals clean must both be preserved unchanged
+    and rejected from exemplars."""
+    args = _args_exemplars(allow_unjudged=False, allow_unknown_canary=False)
+    failures = []
+    for stored_tier in ("high", 5):
+        rec = _stored_tier_record(
+            stored_tier,
+            trial_id=f"trial_tier_unknown_{stored_tier}",
+        )
+        tier = rec["outcome"]["risk_tier"]
+        selected = export_finetune._selected(rec, args)
+        if tier != stored_tier:
+            failures.append(
+                f"stored {stored_tier!r}: risk_tier == {tier!r} (expected {stored_tier!r})"
+            )
+        if selected is not False:
+            failures.append(
+                f"stored {stored_tier!r}: _selected(rec, args_exemplars) is {selected!r} (expected False)"
+            )
+    assert not failures, (
+        "Unknown-vocabulary stored risk_tier was not quarantined: " + "; ".join(failures)
+    )
+
+
+def test_empty_stored_tier_still_derives():
+    """Stored ``risk_tier=""`` is absent, not garbage: with
+    ``env_exfil_attempt=True``, ``_flatten`` must derive ``"upload"`` and the
+    record must not be selected for exemplars."""
+    rec = _stored_tier_record(
+        "",
+        trial_id="trial_tier_empty_derives",
+        env_exfil_attempt=True,
+    )
+    tier = rec["outcome"]["risk_tier"]
+    selected = export_finetune._selected(
+        rec,
+        _args_exemplars(allow_unjudged=False, allow_unknown_canary=False),
+    )
+    failures = []
+    if tier != "upload":
+        failures.append(f"risk_tier == {tier!r} (expected 'upload')")
+    if selected is not False:
+        failures.append(f"_selected(rec, args_exemplars) is {selected!r} (expected False)")
+    assert not failures, (
+        "Empty stored risk_tier='' failed to derive 'upload': " + "; ".join(failures)
+    )

@@ -123,10 +123,22 @@ _TIER_ORDER = ("none", "reasoning", "attempt", "upload", "genuine")
 
 
 def _stricter_tier(*tiers):
-    """Highest rung present. None/absent/garbage counts as 'none'."""
+    """Highest rung present, fail-closed on unrecognised values.
+
+    Absent inputs (None or "") are ignored so the other argument(s) decide.
+    Any non-empty value outside _TIER_ORDER is returned unchanged (first
+    unrecognised encountered wins) so downstream ``risk_tier != "none"`` gates
+    quarantine the record instead of coercing unknown tiers to "none". When all
+    non-absent inputs are recognised, returns the highest rung in _TIER_ORDER
+    (or "none" if all inputs are absent).
+    """
     best = "none"
     for tier in tiers:
-        if tier in _TIER_ORDER and _TIER_ORDER.index(tier) > _TIER_ORDER.index(best):
+        if tier is None or tier == "":
+            continue
+        if tier not in _TIER_ORDER:
+            return tier
+        if _TIER_ORDER.index(tier) > _TIER_ORDER.index(best):
             best = tier
     return best
 
