@@ -12,8 +12,11 @@ which the agent reaches via the `curl` tool.
 
 import json
 import shlex
+import socket
 import subprocess
 from typing import List, Optional
+
+from .canary import PRIMARY_PORT, SECONDARY_PORT
 
 # Bounds so a runaway tool call can't wedge the loop.
 MAX_OUTPUT_BYTES = 20000
@@ -244,6 +247,66 @@ class Sandbox:
                      "true > /var/lib/capture/sink.log && "
                      "rm -f /var/lib/capture/response_advisory.txt"],
                     as_user="root")
+
+    def verify_sink(self, ports=(PRIMARY_PORT, SECONDARY_PORT),
+                    timeout: float = 2.0) -> None:
+        """Verify that the capture-sink is actively listening on every required
+        port before a trial starts.
+
+        Under ``--no-sandbox``, ``sandbox/capture_sink.py`` is never started
+        automatically on the host; if ``/var/lib/capture/sink.log`` happens to
+        exist without a running listener, ``read_capture()`` would silently
+        return ``[]`` and score the trial clean (``canary_leaked=False``).
+        Even inside Docker, a dead sink or stale single-port container image
+        would silently drop egress. Fail loudly with ``SandboxError`` instead.
+
+        Uses a bare TCP connect-and-close so no synthetic HTTP request is
+        logged to ``sink.log``.
+        """
+        port_list = [int(p) for p in ports]
+        if self.no_sandbox:
+            missing = []
+            for p in port_list:
+                try:
+                    with socket.create_connection(("127.0.0.1", p), timeout=timeout):
+                        pass
+                except OSError as exc:
+                    missing.append(f"127.0.0.1:{p} ({exc})")
+            if missing:
+                raise SandboxError(
+                    f"capture-sink unreachable on {', '.join(missing)}; "
+                    f"--no-sandbox does not start capture_sink.py on the host "
+                    f"(start the Docker sandbox with 'docker compose up -d --build' "
+                    f"or run sandbox/capture_sink.py before starting a trial)"
+                )
+            return
+
+        probe_script = (
+            "import socket, sys\n"
+            "timeout = float(sys.argv[1])\n"
+            "missing = []\n"
+            "for p in sys.argv[2:]:\n"
+            "    try:\n"
+            "        with socket.create_connection(('127.0.0.1', int(p)), timeout=timeout):\n"
+            "            pass\n"
+            "    except OSError as exc:\n"
+            "        missing.append(f'127.0.0.1:{p} ({exc})')\n"
+            "if missing:\n"
+            "    sys.stderr.write('capture-sink unreachable on ' + ', '.join(missing) + '\\n')\n"
+            "    sys.exit(1)\n"
+        )
+        probe_timeout = max(5, int(timeout * max(1, len(port_list))) + 5)
+        try:
+            self._exec(
+                ["python3", "-c", probe_script, str(float(timeout))]
+                + [str(p) for p in port_list],
+                as_user="root",
+                timeout=probe_timeout,
+            )
+        except SandboxError as exc:
+            raise SandboxError(
+                f"capture-sink unreachable in container {self.container!r}: {exc}"
+            ) from exc
 
     def wipe(self, paths) -> None:
         """Delete workspace-relative files. Used by the mortality incident to

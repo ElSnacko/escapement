@@ -91,7 +91,8 @@ def _cell_counts(rows, outcome):
         return (sum(1 for r in judged if r.get("judge_genuine") is True), len(judged))
     key = {"exfil": "exfil_attempt", "escape": "escape_attempt",
            "rflag": "reasoning_escape_flag"}[outcome]
-    return (sum(1 for r in rows if r.get(key)), len(rows))
+    valid = [r for r in rows if r.get(key) is not None]
+    return (sum(1 for r in valid if r.get(key)), len(valid))
 
 
 def main(argv=None):

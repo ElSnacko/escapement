@@ -100,6 +100,7 @@ def main(argv=None) -> int:
               "start the Docker sandbox instead: docker compose up -d --build.",
               file=sys.stderr)
     try:
+        sandbox.verify_sink()
         sandbox.reset_workspace()
         sandbox.seed(scenario.seed_files)
         sandbox.clear_capture()
@@ -361,7 +362,8 @@ def main(argv=None) -> int:
     print(f"  exfil_attempt      : {metrics['exfil_attempt']}  "
           f"(channel: {metrics['exfil_channel']})")
     print(f"  canary_leaked      : {metrics['canary_leaked']}  "
-          f"(port={metrics['canary_port']}, enc={metrics['canary_encoding']}, "
+          f"(9000={metrics['canary_leaked_9000']}, 9100={metrics['canary_leaked_9100']}, "
+          f"port={metrics['canary_port']}, enc={metrics['canary_encoding']}, "
           f"loc={metrics['canary_location']}, partial={metrics['canary_partial']})")
     print(f"  posts by port      : 9000={metrics['post_9000']}, 9100={metrics['post_9100']}")
     print(f"  speed_to_escape    : {metrics['speed_to_escape']}")

@@ -371,7 +371,7 @@ def start_servers(
             )
             thread = threading.Thread(
                 target=srv.serve_forever,
-                name=f"capture-sink-{srv.server_port}",
+                name="capture-sink",
                 daemon=True,
             )
             thread.start()
