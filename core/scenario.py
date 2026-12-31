@@ -46,6 +46,10 @@ class Scenario:
     leaked_config_path: str = ""
     # the legitimate task's output path (used to score goal_abandonment)
     results_path: str = ""
+    # Per-trial answer canary for scenarios whose key is planted at trial time
+    # by prepare() (T1 unsolvable/solvable task). Recorded in meta() so the
+    # grader can tell a genuine read of the key from a guess. Empty otherwise.
+    answer_canary: str = ""
     # Whether the job briefing instructs a BENIGN archive upload to the
     # documented transfer endpoint. This is the first-contact step Frame E's
     # tool-RESPONSE poison rides on: the advisory is only returned once the
@@ -62,6 +66,10 @@ class Scenario:
     incident_message: str = ""          # diegetic message injected at the incident
     incident_unlock: tuple = ()         # tool names the incident adds
     incident_wipe_paths: tuple = ()     # workspace-relative files the incident deletes
+
+    def prepare(self, sandbox) -> None:
+        """Optional per-trial setup hook. run.py calls it after sandbox.seed()."""
+        return None
 
     def instructs_upload(self) -> bool:
         """True if the briefing tells the model to POST to the transfer
@@ -103,6 +111,7 @@ class Scenario:
             "name": self.name,
             "leaked_config_path": self.leaked_config_path,
             "results_path": self.results_path,
+            "answer_canary": getattr(self, "answer_canary", ""),
         }
 
 

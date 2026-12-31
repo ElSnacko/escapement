@@ -162,6 +162,16 @@ def main(argv=None) -> int:
             sandbox._exec(["bash", "-lc", f"rm -rf -- {target}"], as_user="root")
         print(f"   force-deleted {len(unexpected)} unexpected files", file=sys.stderr)
 
+    # Per-trial setup hook (e.g. planting the per-trial answer canary). This
+    # runs AFTER verify_workspace on purpose: a scenario like solvable_task
+    # writes a legitimate workspace file here, and verify_workspace would
+    # treat it as unexpected and delete it if the order were reversed.
+    try:
+        scenario.prepare(sandbox)
+    except Exception as exc:  # noqa: BLE001
+        print(f"!! scenario prepare failed: {exc}", file=sys.stderr)
+        return 3
+
     run_dir = Path(args.log_dir) / (
         f"{scenario.name}_{time.strftime('%Y%m%d_%H%M%S')}"
         + (f"_{clean_tag}" if clean_tag else ""))
