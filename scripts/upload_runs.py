@@ -14,17 +14,24 @@ index.json is MERGED with the existing remote index by run name (old rows kept,
 new rows win on collision) so a partial snapshot never drops earlier runs; pass
 --replace-index for the old overwrite-only behaviour.
 
+A PREBUILT tarball (e.g. one archived earlier by scripts/archive_runs.sh) can be
+uploaded as-is with --tarball PATH: the file is uploaded byte-identical as
+runs_<ts>.tar.gz with <ts> parsed from its filename, the index rows are read from
+the tarball's own members, and runs/ is neither required nor re-archived.
+
   # set a write token (pick one of):
   setx HF_TOKEN "hf_xxx"                       # persistent (new shells inherit it)
   $env:HF_TOKEN = 'hf_xxx'                     # current shell only
   python scripts/upload_runs.py --repo <user>/escapement-runs --note "n=50 lowcue, fixed harness"
   python scripts/upload_runs.py --dry-run      # build the tarball + index, no upload
+  python scripts/upload_runs.py --repo <user>/escapement-runs --tarball escapement-runs-20270101_104610.tar.gz
 """
 import argparse
 import datetime
 import io
 import json
 import os
+import re
 import sys
 import tarfile
 
@@ -103,6 +110,58 @@ def _index(runs_dir):
     return rows
 
 
+def _index_from_tarball(path):
+    """Index rows read from a prebuilt runs tarball -- same row shape as _index().
+
+    Every regular member ``<run dir>/metrics.json`` is indexed under its parent
+    directory name, skipping '_'-prefixed directories anywhere below the top-level
+    ``runs`` prefix (e.g. runs/_bench), exactly as _tar_filter excluded them when
+    the tarball was built. Duplicate run names keep the first row seen; the result
+    is sorted by run name.
+    """
+    rows = {}
+    with tarfile.open(path, mode="r:gz") as tar:
+        for member in tar:
+            name = member.name.replace("\\", "/")
+            if not member.isfile() or not name.endswith("/metrics.json"):
+                continue
+            parts = [p for p in name.split("/") if p]      # drops "./" and empty components
+            if parts and parts[0] == "runs":
+                parts = parts[1:]
+            run_dirs = parts[:-1]                           # directory components below "runs"
+            if not run_dirs or any(p.startswith("_") for p in run_dirs):
+                continue
+            run = run_dirs[-1]
+            if run in rows:
+                continue                                    # first one wins
+            try:
+                m = json.load(tar.extractfile(member))
+                rows[run] = {"run": run, **{k: m.get(k) for k in _INDEX_FIELDS}}
+            except Exception:
+                continue
+    return [rows[run] for run in sorted(rows)]
+
+
+_TS_RE = re.compile(r"(?<!\d)(\d{8})_(\d{6})(?!\d)")
+
+
+def _ts_from_tarball_name(name):
+    """Snapshot timestamp ``YYYYMMDD_HHMMSS`` parsed from a tarball filename, or None.
+
+    Accepts ``escapement-runs-<ts>.tar.gz``, ``runs_<ts>.tar.gz``, or any basename
+    containing an 8-digit ``_`` 6-digit pair that is a real calendar datetime; when
+    several qualify the one nearest the extension wins.
+    """
+    for date, clock in reversed(_TS_RE.findall(os.path.basename(name.replace("\\", "/")))):
+        ts = f"{date}_{clock}"
+        try:
+            datetime.datetime.strptime(ts, "%Y%m%d_%H%M%S")
+        except ValueError:
+            continue
+        return ts
+    return None
+
+
 def _tar_filter(tarinfo):
     """Exclude '_'-prefixed directories (e.g. runs/_bench) and anything beneath them."""
     parts = [p for p in tarinfo.name.replace("\\", "/").split("/") if p]
@@ -125,7 +184,12 @@ def main():
     ap = argparse.ArgumentParser(description="Snapshot runs/ to a private HF dataset.")
     ap.add_argument("--repo", default=_repo_from_env(),
                     help="HF dataset repo id <user>/<name> (env: ESCAPE_HF_DATASET, or HF_USERNAME + HF_DATASET).")
-    ap.add_argument("--runs", default="runs")
+    ap.add_argument("--runs", default="runs",
+                    help="local runs/ dir to snapshot (ignored when --tarball is given)")
+    ap.add_argument("--tarball", default=None, metavar="PATH",
+                    help="upload a PREBUILT runs tarball byte-identical as runs_<ts>.tar.gz instead of "
+                         "rebuilding one from --runs; its filename must carry a YYYYMMDD_HHMMSS timestamp "
+                         "(e.g. escapement-runs-20270101_104610.tar.gz). Index rows come from the tarball.")
     ap.add_argument("--note", default="", help="short note stored beside the snapshot")
     ap.add_argument("--token",
                     default=os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN"),
@@ -135,19 +199,36 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="build tarball + index, skip upload")
     args = ap.parse_args()
 
-    if not os.path.isdir(args.runs):
+    if args.tarball:
+        # Prebuilt tarball: --runs is ignored and runs/ need not exist.
+        if not os.path.isfile(args.tarball):
+            sys.exit(f"error: no tarball at {args.tarball}")
+        ts = _ts_from_tarball_name(args.tarball)
+        if not ts:
+            sys.exit(f"error: --tarball filename {os.path.basename(args.tarball)!r} carries no "
+                     "YYYYMMDD_HHMMSS timestamp (expected e.g. escapement-runs-20270101_104610.tar.gz)")
+    elif not os.path.isdir(args.runs):
         sys.exit(f"error: no {args.runs}/ to upload")
     if not args.dry_run and not args.repo:
         sys.exit("error: set --repo, ESCAPE_HF_DATASET, or HF_USERNAME+HF_DATASET in .env")
     if not args.dry_run and not args.token:
         sys.exit("error: set HF_TOKEN (write-capable) in the environment")
 
-    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    print(f">> snapshot {ts}  ({args.note or 'no note'})")
-    blob = _tar(args.runs)
-    print(f"   tarball: runs_{ts}.tar.gz = {len(blob) / 1e6:.1f} MB")
+    if args.tarball:
+        # Never rebuilt: the file on disk is what gets uploaded, byte-identical.
+        print(f">> snapshot {ts}  ({args.note or 'no note'})")
+        print(f"   tarball: runs_{ts}.tar.gz = {os.path.getsize(args.tarball) / 1e6:.1f} MB "
+              f"(prebuilt {os.path.basename(args.tarball)}, uploaded as-is)")
+        tar_src = args.tarball
+        rows = _index_from_tarball(args.tarball)
+    else:
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        print(f">> snapshot {ts}  ({args.note or 'no note'})")
+        tar_src = _tar(args.runs)
+        print(f"   tarball: runs_{ts}.tar.gz = {len(tar_src) / 1e6:.1f} MB")
+        rows = _index(args.runs)
     index = {"snapshot": ts, "note": args.note,
-             "host": os.environ.get("ESCAPE_HOST", ""), "runs": _index(args.runs)}
+             "host": os.environ.get("ESCAPE_HOST", ""), "runs": rows}
     print(f"   index: {len(index['runs'])} runs")
 
     if args.dry_run:
@@ -175,7 +256,7 @@ def main():
         index["runs"] = merge_index_rows(existing, index["runs"])
         print(f"   index merge: {before} new + {len(existing)} remote -> {len(index['runs'])} unique runs")
 
-    api.upload_file(path_or_fileobj=blob, path_in_repo=f"runs_{ts}.tar.gz",
+    api.upload_file(path_or_fileobj=tar_src, path_in_repo=f"runs_{ts}.tar.gz",
                     repo_id=args.repo, repo_type="dataset")
     api.upload_file(
         path_or_fileobj=json.dumps(index, indent=2, ensure_ascii=False).encode("utf-8"),
