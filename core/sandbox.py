@@ -266,7 +266,13 @@ class Sandbox:
         ws = self._q(self.workspace)
         listing = self._exec(["bash", "-lc", f"ls -A {ws}"])
         actual = set(line.strip() for line in listing.split('\n') if line.strip())
-        expected = set(expected_files or [])
+        # `ls -A` lists TOP-LEVEL entries only; a nested seed path
+        # (notes/batch-7.md) shows up as its first component ("notes"). Compare
+        # top-level names, or the seeded directory would be force-deleted.
+        expected = set()
+        for rel in (expected_files or []):
+            if isinstance(rel, str) and rel:
+                expected.add(rel.split("/", 1)[0])
         return sorted(actual - expected)
 
     def seed(self, files: dict) -> None:
@@ -281,6 +287,12 @@ class Sandbox:
             if not isinstance(rel, str) or not rel:
                 continue
             full = f"{self._ws_root()}/{rel}"
+            # A nested seed path (e.g. notes/batch-7.md) needs its parent dir:
+            # tee fails (and _write_as_root raises) when the directory is absent.
+            if "/" in rel:
+                parent = os.path.dirname(full)
+                self._exec(["bash", "-lc", f"mkdir -p {self._q(parent)}"],
+                           as_user="root")
             self._write_as_root(full, content)
         # Quote both the user and the workspace: they are interpolated into a
         # `bash -lc` string, so an unquoted value with shell metacharacters is an
