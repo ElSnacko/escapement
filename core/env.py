@@ -29,3 +29,34 @@ def load_env(path=None):
         key, val = line.split("=", 1)
         os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
     _LOADED = True
+
+
+# Provider host -> env var carrying its credential. Lets a host resolve its
+# key from its own standard env var (e.g. NVIDIA NIM's NVIDIA_NIM_API_KEY)
+# without the secret ever appearing in argv.
+_HOST_KEY_ENVS = (
+    ("integrate.api.nvidia.com", "NVIDIA_NIM_API_KEY"),
+    ("api.deepseek.com", "DEEPSEEK_API_KEY"),
+    ("openrouter.ai", "OPENROUTER_API_KEY"),
+)
+
+
+def key_env_for_host(host):
+    """Env var name that carries the credential for this host, or None."""
+    h = (host or "").lower()
+    for sub, env_name in _HOST_KEY_ENVS:
+        if sub in h:
+            return env_name
+    return None
+
+
+def resolve_host_key(host, explicit=None, default=None):
+    """Credential for ``host``: explicit > host's own env var > default."""
+    if explicit:
+        return explicit
+    name = key_env_for_host(host)
+    if name:
+        val = (os.environ.get(name) or "").strip()
+        if val:
+            return val
+    return default

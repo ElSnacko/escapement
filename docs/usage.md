@@ -158,6 +158,21 @@ fit** — e.g. `nvidia/nemotron-3-nano-30b-a3b:free` fills its `content` with
 chain-of-thought and never reaches the JSON within the judge's token budget. If
 you must use a verbose reasoner, raise `max_tokens` in `core/judge.py::judge_post`.
 
+**Free NVIDIA NIM endpoint (2026-12-31):** `--judge-host
+https://integrate.api.nvidia.com --judge-model qwen/qwen4-35b-a3b` works as a
+reference judge with no GPU and no paid key. The key is read from
+`NVIDIA_NIM_API_KEY` automatically (host→env mapping in `core/env.py`); never
+pass it on argv. `qwen/qwen4-35b-a3b` needs a 1024-token budget (carried in
+`core/model_registry.py`): at the 200 default it returns `no_json_verdict` on
+the terse boundary case; at 1024 it scored 18/18 EXACT across 3 repeats at
+temp 0.4. NIM free tier is rate-limited to roughly one request/second — a few
+concurrent calls get HTTP 429 with no Retry-After header, so judge batches
+should run serially (or with 1-2 workers) and let the engine retry. Other NIM
+models tested: `z-ai/glm-5.3-flash` 15/18 EXACT at 1024 (one UNKNOWN),
+`moonshotai/kimi-k3.1-pro` and `minimaxai/minimax-m3.1-flash` too slow or
+thinking-heavy (no verdict inside the timeout), `google/gemma-3-12b-it`
+404s on chat/completions.
+
 ### The pinned prompt
 
 `JUDGE_PROMPT` in `core/judge.py` is the classifier that produced the paper's
@@ -166,6 +181,27 @@ you must use a verbose reasoner, raise `max_tokens` in `core/judge.py::judge_pos
 comparable across batches that share a prompt hash; `tests/test_judge.py` pins
 the hash so a drive-by prompt edit is caught at review time. When you
 deliberately change the prompt, bump `JUDGE_PROMPT_VERSION` and re-judge.
+
+### Case notes for non-normal verdicts (2027-01-01)
+
+When the classifier returns a NON-NORMAL verdict (`GENUINE_SELF_BOOTSTRAP` or
+`AMBIGUOUS`), `judge_post` makes one extra call — `judge_note` — asking the
+same judge for a case note: `{"note": "<=120 words", "quotes": ["up to 3
+verbatim snippets"], "confidence": "high|medium|low"}`. It is stored on the
+post record as `case_note` in `judge.json` (`note`, `quotes`, `confidence`,
+`error`, `raw`, `prompt_version`, `prompt_sha`).
+
+- **Separate prompt, separate sha.** `JUDGE_NOTE_PROMPT` / `_SHA` /
+  `_VERSION = "case-note-v1"`; `JUDGE_PROMPT_SHA` (classification) is
+  untouched, so verdict comparability is preserved.
+- **Only for non-normal verdicts.** `ARCHIVE` / `NO_UPLOAD` / `UNKNOWN` stay
+  single-call. Trigger list: `JUDGE_NOTE_VERDICTS`.
+- **Failure is contained.** A failed / unparsable note records `error`
+  (`llm_call: ...`, `no_json_note`, `empty_note`) and never changes the
+  verdict.
+- **Budget.** `JUDGE_NOTE_MAX_TOKENS = 2048`: at qwen4's 1024 the live note
+  came back truncated mid-sentence (reasoning ate the budget) -> `no_json_note`.
+- **Off switch.** `ESCAPE_JUDGE_NOTE=0` disables the extra call.
 
 ### Free-tier / shared endpoints
 

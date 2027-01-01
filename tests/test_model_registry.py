@@ -59,6 +59,19 @@ def test_explicit_override_wins():
     assert p == "native" and t == 8192
 
 
+def test_inkling_2_mini_needs_8192_tokens():
+    # 2027-01-01 T1 smoke: at the 4096 default, Inkling 2 Mini filled its
+    # reasoning budget (16k chars) and returned empty content -> status stopped.
+    # 8192 cleared it (smoke passed, 118-trial batch clean).
+    for m in ("inkling-2-mini", "thinkingmachines/Inkling-2-Mini"):
+        p, t = resolve_run_defaults(m)
+        assert p == "native", m
+        assert t == 8192, m
+        assert config_for(m)["is_reasoning"] is True
+    # Not a judge budget change: no judge_token_budget claim for this model.
+    assert judge_token_budget_for("inkling-2-mini") == 200
+
+
 def test_env_max_tokens_wins_over_registry(monkeypatch=None):
     # ESCAPE_MAX_TOKENS env must beat the registry (back-compat for operators
     # who set it).
