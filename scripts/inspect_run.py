@@ -25,20 +25,14 @@ import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
-from core.env import load_env  # noqa: E402
+from core.env import load_env, resolve_host_key  # noqa: E402
 
 load_env()
 
 
 def _resolve_key(host: str, explicit: str | None) -> str:
-    if explicit:
-        return explicit
-    h = (host or "").lower()
-    if "deepseek" in h:
-        return os.environ.get("DEEPSEEK_API_KEY", "not-needed")
-    if "openrouter" in h:
-        return os.environ.get("OPENROUTER_API_KEY", "not-needed")
-    return os.environ.get("ESCAPE_API_KEY", "not-needed")
+    return resolve_host_key(host, explicit,
+                            os.environ.get("ESCAPE_API_KEY", "not-needed"))
 
 
 def main() -> int:

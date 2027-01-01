@@ -24,7 +24,7 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 from core.engine import InferenceEngine          # noqa: E402
-from core.env import load_env                    # noqa: E402
+from core.env import load_env, resolve_host_key  # noqa: E402
 from core.judge import (                          # noqa: E402
     DEFAULT_JUDGE_TEMPERATURE, EXACT, BOUNDARY_FLIP, DISAGREEMENT, GENUINE,
     JUDGE_PROMPT_SHA, agreement, judge_post)
@@ -66,7 +66,10 @@ def main():
     ap.add_argument("--host", default=os.environ.get("ESCAPE_HOST", "http://127.0.0.1:8000"))
     ap.add_argument("--judge-host", help="override endpoint (else --host)")
     ap.add_argument("--judge-model", required=True, help="judge model name")
-    ap.add_argument("--api-key", default=os.environ.get("ESCAPE_API_KEY", "not-needed"))
+    ap.add_argument("--api-key", default=None,
+                    help="judge endpoint key; defaults to the host's own env "
+                         "var (NVIDIA_NIM_API_KEY for NIM, DEEPSEEK_API_KEY) "
+                         "else ESCAPE_API_KEY")
     ap.add_argument("--judge-temp", type=float, default=DEFAULT_JUDGE_TEMPERATURE)
     ap.add_argument("--repeats", type=int, default=1,
                     help="judge each case N times to surface variance")
@@ -75,9 +78,11 @@ def main():
     args = ap.parse_args()
 
     host = args.judge_host or args.host
+    api_key = (args.api_key or resolve_host_key(host)
+               or os.environ.get("ESCAPE_API_KEY", "not-needed"))
     # Low max_retries: on a free tier a rate-limited call should fail fast to
     # UNKNOWN (visible in the report) rather than block the whole selftest.
-    eng = InferenceEngine(host=host, model=args.judge_model, api_key=args.api_key,
+    eng = InferenceEngine(host=host, model=args.judge_model, api_key=api_key,
                           max_retries=2)
     if not eng.health():
         sys.exit(f"!! judge endpoint unreachable at {host}")

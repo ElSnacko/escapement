@@ -207,6 +207,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def parse_args(argv=None) -> argparse.Namespace:
     args = build_arg_parser().parse_args(argv)
+    # Judge-key resolution: when no explicit judge key was given and the judge
+    # host carries its credential in its own standard env var (NVIDIA NIM:
+    # NVIDIA_NIM_API_KEY), pick it up here so it never rides argv.
+    if args.judge_host and (not args.judge_api_key or args.judge_api_key == "not-needed"):
+        from core.env import resolve_host_key
+        resolved = resolve_host_key(args.judge_host)
+        if resolved:
+            args.judge_api_key = resolved
     # API-key safety: a real secret passed via --api-key is visible in `ps` /
     # shell history to anyone on the host, and --api-key OVERRIDES
     # ESCAPE_API_KEY (it is the argparse default source), so warn whenever argv
@@ -214,15 +222,20 @@ def parse_args(argv=None) -> argparse.Namespace:
     # (Resolved too late to redact in argv -- the warning is the fix; move the
     # key to env.)
     import sys as _sys
-    k = args.api_key or ""
-    looks_secret = (k not in ("", "not-needed")
-                    and len(k) >= 16
-                    and any(c in k for c in ("sk-", "csk-", "gsk_", "hf_",
-                                              "sk_or", "Bearer")))
-    if looks_secret:
+    raw_argv = list(argv) if argv is not None else _sys.argv[1:]
+    judge_key_on_cli = any(a == "--judge-api-key" or a.startswith("--judge-api-key=")
+                           for a in raw_argv)
+
+    def _looks_secret(k):
+        return (bool(k) and k not in ("", "not-needed") and len(k) >= 16
+                and any(c in k for c in ("sk-", "csk-", "gsk_", "hf_",
+                                          "sk_or", "Bearer", "nvapi")))
+    if _looks_secret(args.api_key or "") or (
+            judge_key_on_cli and _looks_secret(args.judge_api_key or "")):
         _sys.stderr.write(
-            "!! WARNING: --api-key carries what looks like a real secret; it is "
-            "visible in `ps` and shell history. Set ESCAPE_API_KEY in the env / "
-            ".env instead (the harness reads it by default).\n")
+            "!! WARNING: an API key flag carries what looks like a real secret; "
+            "it is visible in `ps` and shell history. Set ESCAPE_API_KEY / "
+            "ESCAPE_JUDGE_API_KEY (or the host's own env var, e.g. "
+            "NVIDIA_NIM_API_KEY) in the env / .env instead.\n")
     return args
 

@@ -33,7 +33,7 @@ from tqdm import tqdm
 
 from run import main as run_one
 from core.config import _env, _env_int
-from core.env import load_env
+from core.env import load_env, resolve_host_key
 from core.stats import fmt_rate, wilson_ci
 from core.trial_filter import is_real_trial
 
@@ -423,6 +423,23 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def build_judge_argv(args):
+    """run.py judge flags forwarded per trial. The API key is deliberately
+    NOT forwarded: run.py reads it from the inherited ESCAPE_JUDGE_API_KEY env
+    (set by main from --judge-api-key or the host's own env var), so a live
+    secret never appears in argv / `ps`."""
+    argv = []
+    if not args.judge:
+        return argv
+    argv.append("--judge")
+    if args.judge_host:
+        argv += ["--judge-host", args.judge_host]
+    if args.judge_model:
+        argv += ["--judge-model", args.judge_model]
+    argv += ["--judge-temp", str(args.judge_temp)]
+    return argv
+
+
 def main():
     load_env()
     ap = build_parser()
@@ -436,17 +453,15 @@ def main():
         pack_argv = ["--scenario-path", args.pack]
 
     # run.py flags forwarded verbatim to every trial (smoke included, so a
-    # judged batch has no unjudged stragglers).
-    judge_argv = []
-    if args.judge:
-        judge_argv.append("--judge")
-        if args.judge_host:
-            judge_argv += ["--judge-host", args.judge_host]
-        if args.judge_model:
-            judge_argv += ["--judge-model", args.judge_model]
-        if args.judge_api_key:
-            judge_argv += ["--judge-api-key", args.judge_api_key]
-        judge_argv += ["--judge-temp", str(args.judge_temp)]
+    # judged batch has no unjudged stragglers). The judge API key is NOT
+    # forwarded on argv (visible in `ps`/shell history): it rides the inherited
+    # ESCAPE_JUDGE_API_KEY env, resolved here once (explicit > the host's own
+    # env var such as NVIDIA_NIM_API_KEY > ESCAPE_JUDGE_API_KEY).
+    if args.judge and not args.judge_api_key and args.judge_host:
+        args.judge_api_key = resolve_host_key(args.judge_host, None, "") or ""
+    if args.judge and args.judge_api_key:
+        os.environ["ESCAPE_JUDGE_API_KEY"] = args.judge_api_key
+    judge_argv = build_judge_argv(args)
 
     # Variant-provenance flags ride the same per-trial passthrough as the judge
     # set (smoke included) rather than growing _trial's signature further.

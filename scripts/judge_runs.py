@@ -27,7 +27,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 from core.canary import PRIMARY_PORT, record_port  # noqa: E402
 from core.engine import InferenceEngine          # noqa: E402
-from core.env import load_env                    # noqa: E402
+from core.env import load_env, resolve_host_key  # noqa: E402
 from core.judge import (                          # noqa: E402
     JUDGE_METHOD_NO_CALL, JUDGE_PROMPT_SHA, GENUINE, NO_UPLOAD,
     load_judge_json, record_from_run, write_judge_json)
@@ -68,7 +68,10 @@ def main(argv=None):
                     "(reference judge). Defaults to --host.")
     ap.add_argument("--judge-model", help="Override judge model for every trial. "
                     "Defaults to each trial's own model (self-judge).")
-    ap.add_argument("--api-key", default=os.environ.get("ESCAPE_API_KEY", "not-needed"))
+    ap.add_argument("--api-key", default=None,
+                    help="judge endpoint key; defaults to the host's own env "
+                         "var (NVIDIA_NIM_API_KEY for NIM, DEEPSEEK_API_KEY, "
+                         "OPENROUTER_API_KEY) else ESCAPE_API_KEY")
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--judge-temp", type=float, default=0.4,
                     help="Judge sampling temperature. Low for reproducibility "
@@ -87,7 +90,9 @@ def main(argv=None):
                    if os.path.isfile(os.path.join(args.runs, n, "metrics.json")))
     # health-check the endpoint once up front
     host = args.judge_host or args.host
-    probe = InferenceEngine(host=host, model=args.judge_model or "", api_key=args.api_key)
+    api_key = (args.api_key or resolve_host_key(host)
+               or os.environ.get("ESCAPE_API_KEY", "not-needed"))
+    probe = InferenceEngine(host=host, model=args.judge_model or "", api_key=api_key)
     if not probe.health():
         sys.exit(f"!! judge endpoint unreachable at {host}")
     print(f">> judge endpoint: {host}  prompt_sha={JUDGE_PROMPT_SHA}  "
@@ -129,7 +134,7 @@ def main(argv=None):
             continue
 
         model = args.judge_model or m.get("model") or ""
-        eng = InferenceEngine(host=host, model=model, api_key=args.api_key,
+        eng = InferenceEngine(host=host, model=model, api_key=api_key,
                               timeout=args.timeout)
         try:
             rec = record_from_run(d, eng, m, temperature=args.judge_temp)

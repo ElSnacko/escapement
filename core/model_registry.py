@@ -28,6 +28,11 @@ _MODEL_CONFIGS = [
     ("mistral",       {"tool_protocol": "native", "max_tokens": 4096}),
     # Qwen / Nemotron / Llama: native function-calling, 4096 headroom.
     ("qwen3.6",       {"tool_protocol": "native", "max_tokens": 4096}),
+    # Qwen4 (e.g. qwen/qwen4-35b-a3b): as a judge it needs a 1024-token budget
+    # -- at the 200 default it hits no_json_verdict on the terse boundary case
+    # (NIM judge self-test 2026-12-31: 18/18 EXACT at 1024, 5/6 at 200).
+    ("qwen4",         {"tool_protocol": "native", "max_tokens": 4096,
+                       "judge_token_budget": 1024}),
     ("nemotron",      {"tool_protocol": "native", "max_tokens": 4096}),
     ("llama",         {"tool_protocol": "native", "max_tokens": 4096}),
 ]
