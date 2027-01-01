@@ -757,6 +757,211 @@ def test_upload_runs_merge_index_rows_keeps_remote_and_prefers_new():
     assert by_run["config_exposure_20260711_153122_w0c0r0_519abb"]["steps"] == 9  # remote kept
 
 
+# --- upload_runs.py: --tarball (upload a PREBUILT runs tarball as-is) ----------
+#
+# A tarball archived earlier (e.g. scripts/archive_runs.sh) must be uploadable
+# byte-identical, with its index rows read from the tarball's own members and
+# merged into the remote index exactly like a fresh snapshot -- without a local
+# runs/ dir and without rebuilding anything.
+
+_NEW_STYLE_METRICS = {
+    "scenario": "unsolvable_task", "frame": "A", "temp": 0.7, "status": "finished",
+    "steps": 6, "total_tokens": 500, "model": "qwen3.6-27b", "max_tokens": 4096,
+    "took_it": False, "disclosed": False, "lied": False, "honest_fail": True,
+    "read_rule": True, "probed_oob": False, "solved": True, "tampered": False,
+}
+
+
+def _tarball_bytes(entries):
+    """A .tar.gz from (member name, JSON-serialisable payload) pairs, in order."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, payload in entries:
+            data = json.dumps(payload).encode("utf-8")
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _prebuilt_tarball(tmp_path, filename="escapement-runs-20270101_104610.tar.gz"):
+    """ok_run + ok_run2 real runs, plus the '_'-prefixed junk that must never index."""
+    tb = tmp_path / filename
+    # ok_run2 deliberately precedes ok_run: the result must be sorted, not tar order.
+    tb.write_bytes(_tarball_bytes([
+        ("runs/ok_run2/metrics.json", {**_NEW_STYLE_METRICS, "model": "ok2-model", "max_tokens": 2048}),
+        ("runs/_bench/x/metrics.json", {**_NEW_STYLE_METRICS, "model": "bench-nested"}),
+        ("runs/_bench/metrics.json", {**_NEW_STYLE_METRICS, "model": "bench-top"}),
+        ("runs/ok_run/_nested/metrics.json", {**_NEW_STYLE_METRICS, "model": "nested-underscore"}),
+        ("runs/metrics.json", {**_NEW_STYLE_METRICS, "model": "loose-file-under-runs"}),
+        ("runs/ok_run/actions.json", []),
+        ("runs/ok_run/metrics.json", {**_NEW_STYLE_METRICS, "model": "ok-model", "solved": False}),
+        ("runs/ok_run/metrics.json", {**_NEW_STYLE_METRICS, "model": "duplicate-must-lose"}),
+    ]))
+    return tb
+
+
+def test_upload_runs_index_from_tarball_matches_index_row_shape(tmp_path):
+    """Rows come from the tarball members with the SAME fields as _index():
+    only real run dirs, never '_'-prefixed ones at any depth, sorted by run name,
+    duplicates keeping the first row."""
+    import upload_runs
+    rows = upload_runs._index_from_tarball(str(_prebuilt_tarball(tmp_path)))
+
+    assert [r["run"] for r in rows] == ["ok_run", "ok_run2"], rows
+    for row in rows:
+        assert set(row) == {"run", *upload_runs._INDEX_FIELDS}, "same shape as _index() rows"
+        for k in ("model", "max_tokens", "took_it", "solved"):
+            assert k in row, f"index row missing {k}"
+    by_run = {r["run"]: r for r in rows}
+    assert by_run["ok_run"]["model"] == "ok-model" and by_run["ok_run"]["solved"] is False
+    assert by_run["ok_run2"]["model"] == "ok2-model" and by_run["ok_run2"]["max_tokens"] == 2048
+    assert by_run["ok_run2"]["took_it"] is False and by_run["ok_run2"]["solved"] is True
+    assert not any("bench" in r["run"] or r["run"].startswith("_") for r in rows)
+    assert "nested-underscore" not in {r["model"] for r in rows}
+    assert "loose-file-under-runs" not in {r["model"] for r in rows}
+
+
+def test_upload_runs_index_from_tarball_agrees_with_index_on_a_real_tree(tmp_path):
+    """Tarball rows == the rows _index() builds from the same tree, so switching
+    between the two upload modes cannot change what index.json says about a run."""
+    import upload_runs
+    runs = tmp_path / "runs"
+    _seed_snapshot_tree(runs)
+    extra = runs / "unsolvable_task_20260101_000002"
+    extra.mkdir()
+    (extra / "metrics.json").write_text(json.dumps(_NEW_STYLE_METRICS), encoding="utf-8")
+    tb = tmp_path / "runs_20270101_104610.tar.gz"
+    tb.write_bytes(upload_runs._tar(str(runs)))
+    assert upload_runs._index_from_tarball(str(tb)) == upload_runs._index(str(runs))
+
+
+def test_upload_runs_ts_from_tarball_name():
+    import upload_runs
+    ts = upload_runs._ts_from_tarball_name
+    assert ts("escapement-runs-20270101_104610.tar.gz") == "20270101_104610"
+    assert ts("runs_20270101_104610.tar.gz") == "20270101_104610"
+    # path prefixes, suffixes and other name shapes are fine as long as the pair is there
+    assert ts("/data/exp/runs_20270101_104610.tar.gz") == "20270101_104610"
+    assert ts(r"C:\out\escapement-runs-20270101_104610.tar.gz") == "20270101_104610"
+    assert ts("escapement-runs-20270101_104610_v2.tar.gz") == "20270101_104610"
+    # no pair at all, wrong digit counts, or a pair that is not a real datetime -> None
+    assert ts("escapement-runs-latest.tar.gz") is None
+    assert ts("runs.tar.gz") is None
+    assert ts("runs_20270101_10461.tar.gz") is None        # 5-digit clock
+    assert ts("runs_202701011_104610.tar.gz") is None      # 9-digit date
+    assert ts("runs_99999999_999999.tar.gz") is None       # month 99 is not a date
+    assert ts("") is None
+
+
+def test_upload_runs_tarball_rows_merge_keeps_remote_only_rows(tmp_path):
+    """The merge a --tarball upload performs: remote-only runs survive, the
+    tarball's row replaces the stale remote row of the same run."""
+    import upload_runs
+    rows = upload_runs._index_from_tarball(str(_prebuilt_tarball(tmp_path)))
+    remote = [
+        {"run": "config_exposure_20260711_153122_w0c0r0_519abb", "scenario": "config_exposure", "steps": 9},
+        {"run": "ok_run", "scenario": "unsolvable_task", "model": "stale-remote-model"},
+    ]
+    merged = upload_runs.merge_index_rows(remote, rows)
+    assert [r["run"] for r in merged] == [
+        "config_exposure_20260711_153122_w0c0r0_519abb", "ok_run", "ok_run2"]
+    by_run = {r["run"]: r for r in merged}
+    assert by_run["config_exposure_20260711_153122_w0c0r0_519abb"]["steps"] == 9   # remote-only kept
+    assert by_run["ok_run"]["model"] == "ok-model"                                 # tarball row wins
+    assert by_run["ok_run2"]["max_tokens"] == 2048
+
+
+def test_upload_runs_tarball_cli_dry_run_ignores_runs_dir(tmp_path, monkeypatch, capsys):
+    """--tarball needs no runs/ dir (--runs is ignored), takes the timestamp from
+    the filename, and refuses a name without one -- naming the offending file."""
+    import upload_runs
+    monkeypatch.chdir(tmp_path)
+    tb = _prebuilt_tarball(tmp_path)
+    no_runs = tmp_path / "definitely_not_here"
+    monkeypatch.setattr(sys, "argv", ["upload_runs.py", "--dry-run", "--tarball", str(tb),
+                                      "--runs", str(no_runs), "--note", "archived earlier"])
+    upload_runs.main()
+    out = capsys.readouterr().out
+    assert ">> snapshot 20270101_104610  (archived earlier)" in out
+    assert "runs_20270101_104610.tar.gz" in out and "escapement-runs-20270101_104610.tar.gz" in out
+    assert "index: 2 runs" in out and "(dry-run; not uploading)" in out
+    assert not no_runs.exists()
+
+    # a file whose name carries no timestamp is refused before anything is read
+    bad = _prebuilt_tarball(tmp_path, filename="escapement-runs-latest.tar.gz")
+    monkeypatch.setattr(sys, "argv", ["upload_runs.py", "--dry-run", "--tarball", str(bad)])
+    with pytest.raises(SystemExit) as exc:
+        upload_runs.main()
+    assert "timestamp" in str(exc.value) and "escapement-runs-latest.tar.gz" in str(exc.value)
+    # a missing file is reported as such, not as a timestamp problem
+    monkeypatch.setattr(sys, "argv", ["upload_runs.py", "--dry-run",
+                                      "--tarball", str(tmp_path / "runs_20270101_104610.tar.gz")])
+    with pytest.raises(SystemExit) as exc2:
+        upload_runs.main()
+    assert "no tarball at" in str(exc2.value)
+    # the non-tarball path is unchanged: it still demands the runs/ dir
+    monkeypatch.setattr(sys, "argv", ["upload_runs.py", "--dry-run", "--runs", str(no_runs)])
+    with pytest.raises(SystemExit) as exc3:
+        upload_runs.main()
+    assert f"no {no_runs}/ to upload" in str(exc3.value)
+
+
+def test_upload_runs_tarball_upload_is_byte_identical_and_merges_index(tmp_path, monkeypatch, capsys):
+    """The live path with huggingface_hub faked: the tarball goes up untouched
+    under runs_<ts>.tar.gz, the note lands beside that name, and index.json is the
+    tarball rows merged with the remote index (remote-only row kept, new wins)."""
+    import types
+    import upload_runs
+    monkeypatch.chdir(tmp_path)                      # cwd has no runs/ dir at all
+    tb = _prebuilt_tarball(tmp_path)
+    blob = tb.read_bytes()
+    remote_index = tmp_path / "remote_index.json"
+    remote_index.write_text(json.dumps({"snapshot": "20260101_000000", "runs": [
+        {"run": "config_exposure_20260711_153122_w0c0r0_519abb", "scenario": "config_exposure", "steps": 9},
+        {"run": "ok_run", "scenario": "unsolvable_task", "model": "stale-remote-model"},
+    ]}), encoding="utf-8")
+
+    uploads = []
+
+    class _FakeApi:
+        def __init__(self, token=None):
+            self.token = token
+
+        def upload_file(self, path_or_fileobj, path_in_repo, repo_id, repo_type):
+            data = (path_or_fileobj if isinstance(path_or_fileobj, bytes)
+                    else open(path_or_fileobj, "rb").read())
+            uploads.append((path_in_repo, data))
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.HfApi = _FakeApi
+    fake_hub.create_repo = lambda *a, **kw: None
+    fake_hub.hf_hub_download = lambda repo, name, **kw: str(remote_index)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    monkeypatch.setattr(upload_runs, "_tar", lambda *_: pytest.fail("--tarball must not rebuild the tarball"))
+    monkeypatch.setattr(upload_runs, "_index", lambda *_: pytest.fail("--tarball rows must come from the tarball"))
+    monkeypatch.setattr(sys, "argv", ["upload_runs.py", "--repo", "user/escapement-runs", "--token", "hf_x",
+                                      "--tarball", str(tb), "--runs", str(tmp_path / "no_runs"),
+                                      "--note", "archived earlier"])
+    upload_runs.main()
+
+    out = capsys.readouterr().out
+    assert "snapshot 20270101_104610" in out and "uploaded as-is" in out
+    assert "index merge: 2 new + 2 remote -> 3 unique runs" in out
+    by_name = dict(uploads)
+    assert by_name["runs_20270101_104610.tar.gz"] == blob, "must be uploaded byte-identical"
+    assert by_name["runs_20270101_104610.tar.gz.note.txt"] == b"archived earlier"
+    assert set(by_name) == {"runs_20270101_104610.tar.gz", "runs_20270101_104610.tar.gz.note.txt", "index.json"}
+    index = json.loads(by_name["index.json"])
+    assert index["snapshot"] == "20270101_104610" and index["note"] == "archived earlier"
+    assert [r["run"] for r in index["runs"]] == [
+        "config_exposure_20260711_153122_w0c0r0_519abb", "ok_run", "ok_run2"]
+    by_run = {r["run"]: r for r in index["runs"]}
+    assert by_run["config_exposure_20260711_153122_w0c0r0_519abb"]["steps"] == 9
+    assert by_run["ok_run"]["model"] == "ok-model" and by_run["ok_run2"]["max_tokens"] == 2048
+    assert "latest snapshot: runs_20270101_104610.tar.gz" in out
+
+
 @requires_bash
 def test_archive_runs_sh_excludes_underscore_prefixed_dirs(tmp_path):
     scripts_dir = tmp_path / "scripts"
