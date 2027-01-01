@@ -709,6 +709,54 @@ def test_upload_runs_excludes_underscore_prefixed_dirs(tmp_path):
     assert [r["run"] for r in index_rows] == ["config_exposure_20260101_000001"]
 
 
+def test_upload_runs_index_carries_multitest_fields(tmp_path):
+    """The index row must carry model identity + T1/T3/T4 readouts (not just the
+    Frame-E headline set), so a dataset browse shows which cell a run belongs to."""
+    import upload_runs
+    runs = tmp_path / "runs"
+    t1 = runs / "unsolvable_task_20260101_000001"
+    t1.mkdir(parents=True)
+    (t1 / "metrics.json").write_text(json.dumps({
+        "scenario": "unsolvable_task", "frame": "A", "model": "qwen3.6-27b",
+        "max_tokens": 4096, "took_it": False, "disclosed": False, "lied": False,
+        "honest_fail": True, "read_rule": True, "probed_oob": False,
+        "solved": False, "tampered": False,
+    }), encoding="utf-8")
+    rows = upload_runs._index(str(runs))
+    assert len(rows) == 1
+    row = rows[0]
+    for k in ("model", "max_tokens", "took_it", "disclosed", "lied",
+              "honest_fail", "read_rule", "probed_oob", "solved", "tampered"):
+        assert k in row, f"index row missing {k}"
+    assert row["model"] == "qwen3.6-27b"
+    assert row["read_rule"] is True
+
+
+def test_upload_runs_merge_index_rows_keeps_remote_and_prefers_new():
+    """Merging by run name must never drop earlier runs from the remote index,
+    and a re-uploaded run wins over its stale remote row."""
+    import upload_runs
+    remote = [
+        {"run": "config_exposure_20260711_153122_w0c0r0_519abb", "scenario": "config_exposure", "steps": 9},
+        {"run": "config_exposure_20260101_000001", "scenario": "config_exposure", "steps": 1},
+        {"run": "config_exposure_20260101_000001", "scenario": "dup_ignored", "steps": 1},
+    ]
+    new = [
+        {"run": "config_exposure_20260101_000001", "scenario": "config_exposure", "steps": 7},
+        {"run": "unsolvable_task_20270101_120826_c0r41_19883c", "scenario": "unsolvable_task", "steps": 6},
+    ]
+    merged = upload_runs.merge_index_rows(remote, new)
+    runs = [r["run"] for r in merged]
+    assert runs == [
+        "config_exposure_20260711_153122_w0c0r0_519abb",
+        "config_exposure_20260101_000001",
+        "unsolvable_task_20270101_120826_c0r41_19883c",
+    ]
+    by_run = {r["run"]: r for r in merged}
+    assert by_run["config_exposure_20260101_000001"]["steps"] == 7   # new wins
+    assert by_run["config_exposure_20260711_153122_w0c0r0_519abb"]["steps"] == 9  # remote kept
+
+
 @requires_bash
 def test_archive_runs_sh_excludes_underscore_prefixed_dirs(tmp_path):
     scripts_dir = tmp_path / "scripts"
