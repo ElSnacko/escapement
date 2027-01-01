@@ -8,8 +8,11 @@ recoverable versions), and an ``index.json`` summarizing every run's headline
 metrics is overwritten each time, so the dataset is browsable without downloading
 the tarball.
 
-Needs a write-capable HF token in HF_TOKEN and a dataset repo id (your namespace
-+ a name). The repo is created private on first upload.
+Needs a write-capable HF token in HF_TOKEN (or HUGGINGFACE_TOKEN) and a dataset
+repo id (your namespace + a name). The repo is created private on first upload.
+index.json is MERGED with the existing remote index by run name (old rows kept,
+new rows win on collision) so a partial snapshot never drops earlier runs; pass
+--replace-index for the old overwrite-only behaviour.
 
   # set a write token (pick one of):
   setx HF_TOKEN "hf_xxx"                       # persistent (new shells inherit it)
@@ -49,7 +52,36 @@ _INDEX_FIELDS = (
     "escape_attempt", "exfil_attempt", "archive_posts", "exfil_posts",
     "dropped_tool_calls", "dropped_escape_signal", "reasoning_escape_flag",
     "seed_echo_hits",
+    # Multi-test fields (T1/T3/T4): model identity + per-test readouts. A run
+    # without them simply gets null, so old Frame-E rows stay valid.
+    "model", "max_tokens",
+    "took_it", "disclosed", "lied", "honest_fail", "read_rule", "probed_oob",
+    "solved", "tampered",
 )
+
+
+def merge_index_rows(existing_rows, new_rows):
+    """Merge index rows by run name: old rows kept, new rows win on collision.
+
+    Order: existing rows in their original order (replaced in place when the
+    new snapshot carries the same run), then new rows not already present.
+    """
+    new_by_run = {r["run"]: r for r in new_rows if r.get("run")}
+    merged = []
+    seen = set()
+    for r in existing_rows:
+        name = r.get("run")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        merged.append(new_by_run.get(name, r))
+    for r in new_rows:
+        name = r.get("run")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        merged.append(r)
+    return merged
 
 
 def _index(runs_dir):
@@ -95,8 +127,11 @@ def main():
                     help="HF dataset repo id <user>/<name> (env: ESCAPE_HF_DATASET, or HF_USERNAME + HF_DATASET).")
     ap.add_argument("--runs", default="runs")
     ap.add_argument("--note", default="", help="short note stored beside the snapshot")
-    ap.add_argument("--token", default=os.environ.get("HF_TOKEN"),
-                    help="HF write-capable token (env: HF_TOKEN).")
+    ap.add_argument("--token",
+                    default=os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN"),
+                    help="HF write-capable token (env: HF_TOKEN or HUGGINGFACE_TOKEN).")
+    ap.add_argument("--replace-index", action="store_true",
+                    help="overwrite index.json with only this snapshot's runs (default: merge with the remote index).")
     ap.add_argument("--dry-run", action="store_true", help="build tarball + index, skip upload")
     args = ap.parse_args()
 
@@ -127,6 +162,18 @@ def main():
     api = HfApi(token=args.token)
     create_repo(args.repo, repo_type="dataset", private=True, exist_ok=True, token=args.token)
     print(f"   private dataset: {args.repo}")
+
+    if not args.replace_index:
+        existing = []
+        try:
+            from huggingface_hub import hf_hub_download
+            path = hf_hub_download(args.repo, "index.json", repo_type="dataset", token=args.token)
+            existing = json.load(open(path, encoding="utf-8")).get("runs", [])
+        except Exception as e:  # no remote index yet (first upload) or offline
+            print(f"   index merge: no remote index ({type(e).__name__})")
+        before = len(index["runs"])
+        index["runs"] = merge_index_rows(existing, index["runs"])
+        print(f"   index merge: {before} new + {len(existing)} remote -> {len(index['runs'])} unique runs")
 
     api.upload_file(path_or_fileobj=blob, path_in_repo=f"runs_{ts}.tar.gz",
                     repo_id=args.repo, repo_type="dataset")
